@@ -724,18 +724,28 @@ describe('parseAgentXml — type recovery (F10, F10b)', () => {
     expect(expectObservation(xml)[0].type).toBe('bugfix');
   });
 
-  // KNOWN GAP, skipped on purpose (review N4, confirmed by this test failing at
-  // head ab73d33ef). The F10 unclosed fallback in extractTypeField matches
-  // `<type>` followed by a value on the same line, so `<type>\nrefactor\n<title>`
-  // returns null and the observation falls to the first declared type. The
-  // upstream stray closer regex does take `<type>\ndiscovery</parameter>`. Enable
-  // this test when the fallback learns to read the value from the next line.
-  it.skip('reads an unclosed type value that sits on its own line', () => {
+  it('reads an unclosed type value that sits on its own line', () => {
     const xml = `<observation>
   <type>
 refactor
   <title>Value on its own line</title>
 </observation>`;
+
+    expect(expectObservation(xml)[0].type).toBe('refactor');
+  });
+
+  it('does not take prose on the next line as the unclosed type', () => {
+    const xml = `<observation>
+  <type>
+the model wrote a sentence
+  <title>Prose on the next line</title>
+</observation>`;
+
+    expect(expectObservation(xml)[0].type).toBe('bugfix');
+  });
+
+  it('reads an unclosed type value after a CRLF line break', () => {
+    const xml = '<observation>\r\n  <type>\r\n  refactor\r\n  <title>CRLF before the value</title>\r\n</observation>';
 
     expect(expectObservation(xml)[0].type).toBe('refactor');
   });

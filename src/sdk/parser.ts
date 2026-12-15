@@ -443,9 +443,11 @@ const MAX_UNCLOSED_TYPE_CHARS = 64;
  * F10: the observer also closes the type with a stray tag and never writes
  * `</type>` (`<type>discovery</parameter>`, `<type>bugfix</reasoning_effort>`),
  * which left no match and filed the observation under the first declared type.
- * When no `</type>` closes the element, the value is the text after the last
- * `<type>` up to the next tag or line break, unless it runs past
- * MAX_UNCLOSED_TYPE_CHARS, which marks prose rather than an id.
+ * When no `</type>` closes the element, the value is one bare id after the last
+ * `<type>`, on the same line or on the next (`<type>refactor\n<title>`,
+ * `<type>\nrefactor\n<title>`), alone on its line before the next tag, line
+ * break or end of input. A value with a space and more words after it is prose,
+ * and so is one past MAX_UNCLOSED_TYPE_CHARS.
  */
 function extractTypeField(content: string): string | null {
   const markup = maskXmlLiteralMarkup(content);
@@ -456,18 +458,26 @@ function extractTypeField(content: string): string | null {
     const stray = /<type[ \t\r\n]*>\s*([A-Za-z][\w-]*)\s*<\/[A-Za-z_][\w-]*[ \t\r\n]*>/i.exec(markup);
     if (stray) return stray[1];
 
-    // FORK F10: no closing tag of any kind. The id runs from the last `<type>`
-    // to the next tag or line break (`<type>refactor\n<title>`). Upstream
-    // returns null here. Past MAX_UNCLOSED_TYPE_CHARS it is prose, not an id.
-    // A value with a space in it is prose too, so only one bare id is accepted,
-    // as in the stray closer case above (upstream test: no prose as the type).
-    const unclosed = [...markup.matchAll(/<type[ \t\r\n]*>([^<\r\n]+)/gi)].pop();
-    if (!unclosed || unclosed.index === undefined) return null;
+    // FORK F10: no closing tag of any kind. The id follows the last `<type>`,
+    // after any whitespace including line breaks (`<type>refactor\n<title>`,
+    // `<type>\r\nrefactor\r\n<title>`), and ends its line: a tag, a line break
+    // or the end of input comes next. Upstream returns null here. Only one bare
+    // id is accepted, as in the stray closer case above, so a value with more
+    // words on its line is prose (upstream test: no prose as the type), and so
+    // is one past MAX_UNCLOSED_TYPE_CHARS. Masking is one for one, so the
+    // offsets hold in the original text, which the value is read from.
+    const opening = [...markup.matchAll(/<type[ \t\r\n]*>/gi)].pop();
+    if (!opening || opening.index === undefined) return null;
 
-    const start = unclosed.index + unclosed[0].indexOf('>') + 1;
-    const unclosedValue = decodeXmlReferences(content.slice(start, start + unclosed[1].length)).trim();
-    if (unclosedValue === '' || unclosedValue.length > MAX_UNCLOSED_TYPE_CHARS) return null;
-    return /^[A-Za-z][\w-]*$/.test(unclosedValue) ? unclosedValue : null;
+    const start = opening.index + opening[0].length;
+    const bareId = /^(\s*)([A-Za-z][\w-]*)[ \t]*(?=[\r\n<]|$)/.exec(markup.slice(start));
+    if (!bareId) return null;
+
+    const idStart = start + bareId[1].length;
+    const unclosedValue = decodeXmlReferences(content.slice(idStart, idStart + bareId[2].length)).trim();
+    return unclosedValue !== '' && unclosedValue.length <= MAX_UNCLOSED_TYPE_CHARS && /^[A-Za-z][\w-]*$/.test(unclosedValue)
+      ? unclosedValue
+      : null;
   }
 
   const value = decodeXmlReferences(originalElementBody(content, match).replace(XML_ELEMENT_TAG_PATTERN, '')).trim();

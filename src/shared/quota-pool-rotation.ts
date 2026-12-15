@@ -89,6 +89,18 @@ export function planPoolRotation(now: number = Date.now()): PoolRotationPlan {
   return { rotate: true, reason: 'rotate', rotatedToId };
 }
 
+/**
+ * True while the restart guard sits at its limit for the current window.
+ * planPoolRotation arms the provider breaker in that state, so a caller must
+ * not clear that breaker on the strength of a healthy pool token. Consumes no
+ * restart.
+ */
+export function isPoolRestartGuardTripped(now: number = Date.now()): boolean {
+  if (!oauthTokenPool.isConfigured()) return false;
+  const live = restartStamps.filter(stamp => now - stamp < POOL_RESTART_WINDOW_MS).length;
+  return live >= Math.max(1, oauthTokenPool.size);
+}
+
 /** Test seam: forget recorded restarts. */
 export function resetPoolRestartGuard(): void {
   restartStamps.length = 0;

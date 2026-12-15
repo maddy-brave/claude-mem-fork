@@ -18,7 +18,12 @@ import { resetDependencyStatusesForTesting } from '../../src/shared/dependency-h
 import * as observerHealth from '../../src/shared/observer-health.js';
 import { clearKeychainCooldown, readClaudeOAuthToken } from '../../src/shared/oauth-token.js';
 import { oauthTokenPool } from '../../src/shared/oauth-token-pool.js';
-import { coolActiveToken, resetPoolRestartGuard } from '../../src/shared/quota-pool-rotation.js';
+import {
+  coolActiveToken,
+  isPoolRestartGuardTripped,
+  planPoolRotation,
+  resetPoolRestartGuard,
+} from '../../src/shared/quota-pool-rotation.js';
 
 const { SessionRoutes } = await import('../../src/services/worker/http/routes/SessionRoutes.js');
 
@@ -52,15 +57,27 @@ function nextTick(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, 5));
 }
 
+// One buffered message until something discards it, as in production. Upstream
+// handleGeneratorExit empties the buffer on a quota or auth abort, so the
+// deferred resume finds an empty queue and starts nothing. A newly captured
+// event buffers one more message. Same shape as overflow-recycle-resume.test.ts.
+let pendingCount = 1;
+function capture(): void {
+  pendingCount += 1;
+}
+
 function buildRoutes(session: ActiveSession, startSession: (s: ActiveSession) => Promise<void>) {
+  pendingCount = 1;
   let active: ActiveSession | undefined = session;
   const sessionManager = {
     getSession: () => active,
-    getMessageBuffer: () => ({ getPendingCount: () => 1, peekTypes: () => [] }),
+    getMessageBuffer: () => ({ getPendingCount: () => pendingCount, getParkedMessages: () => [], peekTypes: () => [] }),
     removeSessionImmediate: () => { active = undefined; },
-    // Upstream handleGeneratorExit discards buffered work on a quota or auth
-    // abort and calls this without optional chaining.
-    discardBufferedWork: () => 0,
+    discardBufferedWork: () => {
+      const cleared = pendingCount;
+      pendingCount = 0;
+      return cleared;
+    },
   };
   return new SessionRoutes(
     sessionManager as any,
@@ -136,16 +153,19 @@ describe('observer rotates to the pool after an in-band auth refusal (fork P4)',
     resetQuotaCooldownsForTesting();
   });
 
-  it('restarts on a healthy pool token and books no auth outage', async () => {
+  it('rotates to a healthy pool token on the next fresh event and books no auth outage', async () => {
     armPool(['pool-token-refused', 'pool-token-spare']);
     const session = makeSession();
     let starts = 0;
+    const tokensRead: string[] = [];
     const routes = buildRoutes(session, async s => {
       starts += 1;
       if (starts === 1) {
         await refusedOnPoolToken(s);
         return;
       }
+      const result = await readClaudeOAuthToken();
+      if (result.kind === 'present') tokensRead.push(result.token);
       await new Promise<void>(() => {});
     });
 
@@ -153,7 +173,17 @@ describe('observer rotates to the pool after an in-band auth refusal (fork P4)',
     await session.generatorPromise;
     await nextTick();
 
+    // The aborted batch is discarded, so the deferred resume starts nothing.
+    expect(starts).toBe(1);
+    expect(observerHealth.readObserverHealth()?.consecutiveFailures ?? 0).toBe(0);
+
+    capture();
+    void routes.ensureGeneratorRunning(session.sessionDbId, 'observation');
+    await nextTick();
+    await nextTick();
+
     expect(starts).toBe(2);
+    expect(tokensRead).toEqual(['pool-token-spare']);
     expect(observerHealth.readObserverHealth()?.consecutiveFailures ?? 0).toBe(0);
   });
 
@@ -205,10 +235,19 @@ describe('observer rotates to the pool after an in-band auth refusal (fork P4)',
     await routes.ensureGeneratorRunning(session.sessionDbId, 'observation');
     await session.generatorPromise;
     await nextTick();
+
+    // The first refusal rotates to the second token. The aborted batch is
+    // discarded, so nothing restarts until the next captured event.
+    expect(starts).toBe(1);
+    expect(observerHealth.readObserverHealth()?.consecutiveFailures ?? 0).toBe(0);
+
+    capture();
+    void routes.ensureGeneratorRunning(session.sessionDbId, 'observation');
+    await nextTick();
     await session.generatorPromise;
     await nextTick();
 
-    // First start rotates to the second token, the second start exhausts the pool.
+    // The second start refuses the last healthy token and exhausts the pool.
     expect(starts).toBe(2);
     expect(observerHealth.readObserverHealth()!.lastErrorKind).toBe('auth_invalid');
   });
@@ -247,5 +286,17 @@ describe('observer rotates to the pool after an in-band auth refusal (fork P4)',
 
     expect(starts).toBe(1);
     expect(String(observerHealth.readObserverHealth()!.lastErrorMessage)).toContain('organization has disabled');
+  });
+
+  it('reports the restart guard as tripped once the pool size is spent in the window', () => {
+    armPool(['pool-token-a', 'pool-token-b']);
+    expect(isPoolRestartGuardTripped()).toBe(false);
+    expect(planPoolRotation().rotate).toBe(true);
+    expect(isPoolRestartGuardTripped()).toBe(false);
+    expect(planPoolRotation().rotate).toBe(true);
+    expect(isPoolRestartGuardTripped()).toBe(true);
+    expect(planPoolRotation().reason).toBe('guard_tripped');
+    resetPoolRestartGuard();
+    expect(isPoolRestartGuardTripped()).toBe(false);
   });
 });

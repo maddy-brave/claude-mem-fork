@@ -684,7 +684,7 @@ describe('parseAgentXml — type recovery (F10, F10b)', () => {
     expect(result.map(o => o.type)).toEqual(['discovery', 'discovery', 'discovery']);
   });
 
-  it('does not treat a long unclosed run of prose as a type', () => {
+  it('does not treat a long unclosed run of prose with spaces as a type', () => {
     const xml = `<observation>
   <type>${'this is a whole sentence the model wrote into the type slot by mistake '.repeat(3)}
   <title>Runaway type</title>
@@ -693,6 +693,44 @@ describe('parseAgentXml — type recovery (F10, F10b)', () => {
     const result = expectObservation(xml);
 
     expect(result[0].type).toBe('bugfix');
+  });
+
+  it('returns null for an empty unclosed type followed directly by another tag', () => {
+    // The fallback must not take the next tag name as the value.
+    const xml = `<observation>
+  <type>
+  <title>No value</title>
+</observation>`;
+
+    expect(expectObservation(xml)[0].type).toBe('bugfix');
+  });
+
+  it('stops a single unbroken unclosed token at MAX_UNCLOSED_TYPE_CHARS', () => {
+    // No space in it, so the bare id rule alone would accept it. Only the
+    // 64 character cap tells the 64 character token from the 65 character one.
+    const atCap = 'a'.repeat(64);
+    const overCap = 'a'.repeat(65);
+    const within = `<observation>
+  <type>${atCap}
+  <title>Token at the cap</title>
+</observation>`;
+    const beyond = `<observation>
+  <type>${overCap}
+  <title>Token over the cap</title>
+</observation>`;
+
+    expect(expectObservation(within)[0].type).toBe(atCap);
+    expect(expectObservation(beyond)[0].type).toBe('bugfix');
+  });
+
+  it('reads only the first line of an unclosed type value', () => {
+    const xml = `<observation>
+  <type>refactor
+some prose on the next line
+  <title>First line only</title>
+</observation>`;
+
+    expect(expectObservation(xml)[0].type).toBe('refactor');
   });
 
   it('reads an unclosed type id that carries an underscore', () => {

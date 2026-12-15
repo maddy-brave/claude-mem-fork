@@ -459,12 +459,15 @@ function extractTypeField(content: string): string | null {
     // FORK F10: no closing tag of any kind. The id runs from the last `<type>`
     // to the next tag or line break (`<type>refactor\n<title>`). Upstream
     // returns null here. Past MAX_UNCLOSED_TYPE_CHARS it is prose, not an id.
+    // A value with a space in it is prose too, so only one bare id is accepted,
+    // as in the stray closer case above (upstream test: no prose as the type).
     const unclosed = [...markup.matchAll(/<type[ \t\r\n]*>([^<\r\n]+)/gi)].pop();
     if (!unclosed || unclosed.index === undefined) return null;
 
     const start = unclosed.index + unclosed[0].indexOf('>') + 1;
     const unclosedValue = decodeXmlReferences(content.slice(start, start + unclosed[1].length)).trim();
-    return unclosedValue === '' || unclosedValue.length > MAX_UNCLOSED_TYPE_CHARS ? null : unclosedValue;
+    if (unclosedValue === '' || unclosedValue.length > MAX_UNCLOSED_TYPE_CHARS) return null;
+    return /^[A-Za-z][\w-]*$/.test(unclosedValue) ? unclosedValue : null;
   }
 
   const value = decodeXmlReferences(originalElementBody(content, match).replace(XML_ELEMENT_TAG_PATTERN, '')).trim();

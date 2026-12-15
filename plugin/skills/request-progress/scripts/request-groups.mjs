@@ -5367,6 +5367,189 @@ var init_observed_billing = __esm({
   }
 });
 
+// src/shared/oauth-token-pool.ts
+import { existsSync as existsSync12, readFileSync as readFileSync8 } from "fs";
+import { join as join10 } from "path";
+import { createHash as createHash6 } from "crypto";
+function deriveId(token) {
+  return createHash6("sha256").update(token).digest("hex").slice(0, 12);
+}
+function parseTokenFile(filePath) {
+  let raw;
+  try {
+    raw = readFileSync8(filePath, "utf-8");
+  } catch {
+    return [];
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const entries = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    let tokenValue;
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx > 0) {
+      const beforeColon = trimmed.slice(0, colonIdx);
+      if (beforeColon.length > 0 && !/\s/.test(beforeColon)) {
+        tokenValue = trimmed.slice(colonIdx + 1).trim();
+      } else {
+        tokenValue = trimmed;
+      }
+    } else {
+      tokenValue = trimmed;
+    }
+    if (!tokenValue) continue;
+    if (!seen.has(tokenValue)) {
+      seen.add(tokenValue);
+      entries.push({ id: deriveId(tokenValue), token: tokenValue });
+    }
+  }
+  return entries;
+}
+var DEFAULT_COOLDOWN_MS, KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, OAuthTokenPool, oauthTokenPool;
+var init_oauth_token_pool = __esm({
+  "src/shared/oauth-token-pool.ts"() {
+    "use strict";
+    init_paths();
+    init_logger();
+    DEFAULT_COOLDOWN_MS = {
+      rate_limit: 15 * 6e4,
+      // 15 min
+      quota_exhausted: 60 * 6e4,
+      // 1 h
+      auth_invalid: 6 * 60 * 6e4
+      // 6 h (treat as likely-dead)
+    };
+    KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS = 15 * 6e4;
+    OAuthTokenPool = class {
+      _entries = [];
+      _cooldowns = /* @__PURE__ */ new Map();
+      // id -> cooldownUntilMs
+      _lastSelectedId;
+      _loaded = false;
+      /** Reload the token file from disk. Called lazily on first access. */
+      loadPool() {
+        const filePath = process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE ?? join10(paths.dataDir(), ".oauth_tokens");
+        if (!existsSync12(filePath)) {
+          this._entries = [];
+          this._loaded = true;
+          return [];
+        }
+        this._entries = parseTokenFile(filePath);
+        this._loaded = true;
+        if (this._entries.length > 0) {
+          logger.info("OAUTH", `Token pool loaded: ${this._entries.length} token(s)`, {
+            ids: this._entries.map((e) => e.id)
+          });
+        }
+        return this._entries;
+      }
+      ensureLoaded() {
+        if (!this._loaded) this.loadPool();
+      }
+      /** Pool size (entry count). */
+      get size() {
+        this.ensureLoaded();
+        return this._entries.length;
+      }
+      /** The id of the most-recently selected token. */
+      get lastSelectedId() {
+        return this._lastSelectedId;
+      }
+      /**
+       * Select the first token whose cooldown has expired.
+       * If ALL tokens are on cooldown, return the one with the soonest
+       * cooldownUntil (still attempt — better than a hard fail).
+       * Returns undefined only when the pool is empty.
+       */
+      selectToken() {
+        this.ensureLoaded();
+        if (this._entries.length === 0) return void 0;
+        const now = Date.now();
+        const healthy = this._entries.filter(
+          (e) => (this._cooldowns.get(e.id) ?? 0) <= now
+        );
+        let selected;
+        if (healthy.length > 0) {
+          selected = healthy[0];
+        } else {
+          selected = this._entries.reduce((best, cur) => {
+            const bestUntil = this._cooldowns.get(best.id) ?? 0;
+            const curUntil = this._cooldowns.get(cur.id) ?? 0;
+            return curUntil < bestUntil ? cur : best;
+          });
+        }
+        this._lastSelectedId = selected.id;
+        return selected;
+      }
+      /**
+       * Mark a token on cooldown. retryAfterMs overrides the default when the
+       * error surface carries a retry-after hint.
+       */
+      markCooldown(id, kind, retryAfterMs) {
+        const duration3 = retryAfterMs ?? DEFAULT_COOLDOWN_MS[kind];
+        const until = Date.now() + duration3;
+        this._cooldowns.set(id, until);
+        logger.info("OAUTH", `Pool token cooled: id=${id} kind=${kind} cooldownUntil=${new Date(until).toISOString()}`);
+      }
+      /**
+       * True if at least one token OTHER than lastSelectedId has cooldownUntil <= now.
+       * Used by ClaudeProvider to decide whether rotation is worth attempting.
+       */
+      hasAnotherHealthyToken() {
+        this.ensureLoaded();
+        if (this._entries.length <= 1) return false;
+        const now = Date.now();
+        return this._entries.some(
+          (e) => e.id !== this._lastSelectedId && (this._cooldowns.get(e.id) ?? 0) <= now
+        );
+      }
+      /** True when a pool is configured (at least one token loaded). */
+      isConfigured() {
+        return this.size > 0;
+      }
+      /**
+       * Id of the first token not cooling, or undefined when every token is
+       * cooling or the pool is empty. This is the token selectToken() will pick.
+       */
+      firstHealthyId() {
+        this.ensureLoaded();
+        const now = Date.now();
+        return this._entries.find((e) => (this._cooldowns.get(e.id) ?? 0) <= now)?.id;
+      }
+      /** True if at least one token in the pool is not cooling. */
+      hasHealthyToken() {
+        return this.firstHealthyId() !== void 0;
+      }
+      /** Test seam: drop all cooldown state and the selection. */
+      resetForTests() {
+        this._cooldowns.clear();
+        this._lastSelectedId = void 0;
+        this._entries = [];
+        this._loaded = false;
+      }
+      /**
+       * True if every token in the pool has cooldownUntil > now.
+       */
+      allExhausted() {
+        this.ensureLoaded();
+        if (this._entries.length === 0) return false;
+        const now = Date.now();
+        return this._entries.every((e) => (this._cooldowns.get(e.id) ?? 0) > now);
+      }
+      /** Expose entries (without raw tokens) for diagnostics. */
+      statusSnapshot() {
+        this.ensureLoaded();
+        return this._entries.map((e) => ({
+          id: e.id,
+          cooldownUntil: this._cooldowns.get(e.id)
+        }));
+      }
+    };
+    oauthTokenPool = new OAuthTokenPool();
+  }
+});
+
 // src/shared/oauth-token.ts
 import { execFile } from "child_process";
 import { promisify } from "util";
@@ -5377,12 +5560,13 @@ var init_oauth_token = __esm({
     init_paths();
     init_SettingsDefaultsManager();
     init_logger();
+    init_oauth_token_pool();
     execFileAsync = promisify(execFile);
   }
 });
 
 // src/shared/EnvManager.ts
-import { existsSync as existsSync12, readFileSync as readFileSync8, writeFileSync as writeFileSync2, mkdirSync as mkdirSync4, chmodSync as chmodSync2 } from "fs";
+import { existsSync as existsSync13, readFileSync as readFileSync9, writeFileSync as writeFileSync2, mkdirSync as mkdirSync4, chmodSync as chmodSync2 } from "fs";
 import { parseEnv as parseEnv2 } from "util";
 function envFilePath() {
   return process.env.CLAUDE_MEM_ENV_FILE ?? paths.envFile();
@@ -5392,11 +5576,11 @@ function parseEnvFile(content) {
 }
 function loadClaudeMemEnv() {
   const envFile = envFilePath();
-  if (!existsSync12(envFile)) {
+  if (!existsSync13(envFile)) {
     return {};
   }
   try {
-    const content = readFileSync8(envFile, "utf-8");
+    const content = readFileSync9(envFile, "utf-8");
     const parsed = parseEnvFile(content);
     const result = {};
     for (const key of CREDENTIAL_KEYS) {
@@ -5557,19 +5741,19 @@ __export(request_judge_exports, {
   routeUndecided: () => routeUndecided,
   rulesJudge: () => rulesJudge
 });
-import { readFileSync as readFileSync9 } from "node:fs";
-import { join as join10 } from "node:path";
+import { readFileSync as readFileSync10 } from "node:fs";
+import { join as join11 } from "node:path";
 function packageVersion() {
-  if (true) return "17.4.1";
+  if (true) return "17.4.1-fork.1";
   try {
-    return JSON.parse(readFileSync9(new URL("../../../package.json", import.meta.url), "utf8")).version || "0.0.0-dev";
+    return JSON.parse(readFileSync10(new URL("../../../package.json", import.meta.url), "utf8")).version || "0.0.0-dev";
   } catch {
     return "0.0.0-dev";
   }
 }
-function bandFor(confidence, { join: join14 = JOIN_THRESHOLD, suggest = SUGGEST_THRESHOLD } = {}) {
+function bandFor(confidence, { join: join15 = JOIN_THRESHOLD, suggest = SUGGEST_THRESHOLD } = {}) {
   if (!Number.isFinite(confidence)) throw new TypeError(`A judge's confidence must be a number, got ${confidence}.`);
-  return confidence >= join14 ? "join" : confidence >= suggest ? "suggest" : "new";
+  return confidence >= join15 ? "join" : confidence >= suggest ? "suggest" : "new";
 }
 function contextReader(database) {
   let sessions = null;
@@ -5749,7 +5933,7 @@ async function routeUndecided({ dir = LEDGER_DIR, database, judge = null, now = 
   let working = ledger.groups;
   let readHash = readHashOf(ledger, "request-groups.json");
   const persist = () => {
-    if (apply) writeJsonAtomic(join10(dir, "request-groups.json"), working, { readHash });
+    if (apply) writeJsonAtomic(join11(dir, "request-groups.json"), working, { readHash });
   };
   for (; ; ) {
     const input2 = readGroupingInput ? await readGroupingInput({ ledger: { groups: working, progress: ledger.progress, agentWrittenPromptIds: ledger.agentWrittenPromptIds }, sinceEpoch, skip: [...skip] }) : groupingInput({ ...ledger, groups: working }, database, { sinceEpoch, limit: Infinity, skip });
@@ -5870,7 +6054,7 @@ function decideSuggestion({ dir, database, conversationKey: conversationKey2, ac
     next.updatedAt = iso2(now);
   }
   if (writeGroups) writeGroups(next);
-  else writeJsonAtomic(join10(dir, "request-groups.json"), next);
+  else writeJsonAtomic(join11(dir, "request-groups.json"), next);
   return { status: next.suggestions[conversationKey2].status, requestId: next.conversations[conversationKey2] ?? null };
 }
 var DAY_MS, iso2, JOIN_THRESHOLD, SUGGEST_THRESHOLD, DREX_JOIN_THRESHOLD, DREX_SUGGEST_THRESHOLD, MAX_CANDIDATE_REQUESTS, MAX_DECISION_BODY_BYTES, DECISION_TIMEOUT_MS, JEV_MODEL, OPENROUTER_DECISIONS_URL, DREX_BASE_URL, DREX_MODEL, DREX_CLIENT_NAME, CONTEXT_PROMPTS, CONTEXT_PROMPT_CHARS, CONTEXT_RECORDED_TITLES, CONTEXT_TITLE_CHARS, PICK_INSTRUCTIONS, CHECK_INSTRUCTIONS, CHECK_CRITERIA, clean, rulesJudge, jevJudge, drexClientHeader;
@@ -5925,9 +6109,9 @@ var init_request_judge = __esm({
 
 // src/services/work-view/request-groups.mjs
 import { createRequire } from "node:module";
-import { createHash as createHash6 } from "node:crypto";
-import { readFileSync as readFileSync10, readdirSync, statSync as statSync6 } from "node:fs";
-import { join as join11 } from "node:path";
+import { createHash as createHash7 } from "node:crypto";
+import { readFileSync as readFileSync11, readdirSync, statSync as statSync6 } from "node:fs";
+import { join as join12 } from "node:path";
 function placeholders(values2) {
   return values2.map(() => "?").join(",");
 }
@@ -6111,7 +6295,7 @@ function readGoals(database) {
 }
 function readBytes(path4) {
   try {
-    return readFileSync10(path4);
+    return readFileSync11(path4);
   } catch (error62) {
     if (error62.code === "ENOENT") return null;
     throw error62;
@@ -6655,7 +6839,7 @@ function storyInput(groups, reviews, story, dismissedRules, activeRules = []) {
 }
 function readRefreshStatus(dir) {
   try {
-    return readJson(join11(dir, "refresh.json"), null);
+    return readJson(join12(dir, "refresh.json"), null);
   } catch (error62) {
     if (error62 instanceof SyntaxError) return null;
     throw error62;
@@ -6663,24 +6847,24 @@ function readRefreshStatus(dir) {
 }
 function readLedger(dir = LEDGER_DIR) {
   const readHashes = {};
-  const groups = readJson(join11(dir, "request-groups.json"), emptyGroups(), readHashes, "request-groups.json");
+  const groups = readJson(join12(dir, "request-groups.json"), emptyGroups(), readHashes, "request-groups.json");
   const progress = {};
   let names = [];
   try {
-    names = readdirSync(join11(dir, "progress")).filter((name) => /^g_[0-9a-f]{12}\.json$/.test(name));
+    names = readdirSync(join12(dir, "progress")).filter((name) => /^g_[0-9a-f]{12}\.json$/.test(name));
   } catch (error62) {
     if (error62.code !== "ENOENT") throw error62;
   }
   for (const name of names) {
-    const entry = readJson(join11(dir, "progress", name), null, readHashes, `progress/${name}`);
+    const entry = readJson(join12(dir, "progress", name), null, readHashes, `progress/${name}`);
     if (entry?.groupId && groups.groups[entry.groupId]) progress[entry.groupId] = { ...entry, title: groups.groups[entry.groupId].title };
   }
   return {
     groups,
     progress,
-    story: readJson(join11(dir, "story.json"), null, readHashes, "story.json"),
+    story: readJson(join12(dir, "story.json"), null, readHashes, "story.json"),
     refresh: readRefreshStatus(dir),
-    agentWrittenPromptIds: new Set(readJson(join11(dir, AGENT_WRITTEN_PROMPTS_FILE), { promptIds: [] }).promptIds ?? []),
+    agentWrittenPromptIds: new Set(readJson(join12(dir, AGENT_WRITTEN_PROMPTS_FILE), { promptIds: [] }).promptIds ?? []),
     readHashes
   };
 }
@@ -6734,7 +6918,7 @@ function requestRecord(ledger, groupId, asks, conversations) {
 }
 function basisForConversations(ledger, groupId, conversations, title = ledger.groups.groups[groupId].title) {
   const group = ledger.groups.groups[groupId];
-  return createHash6("sha256").update(JSON.stringify({ title, firstAsk: group.anchorAsk?.text ?? null, conversations })).digest("hex").slice(0, 16);
+  return createHash7("sha256").update(JSON.stringify({ title, firstAsk: group.anchorAsk?.text ?? null, conversations })).digest("hex").slice(0, 16);
 }
 function focusRequestIndex(ledger) {
   let byGroup;
@@ -6957,7 +7141,7 @@ function validateSubFocusAnswer(answer, input2, { coerce = false, recordPass = t
     return true;
   });
   const joining = /* @__PURE__ */ new Map();
-  const join14 = (subFocusId, anchors) => joining.set(subFocusId, [...joining.get(subFocusId) ?? [], ...anchors]);
+  const join15 = (subFocusId, anchors) => joining.set(subFocusId, [...joining.get(subFocusId) ?? [], ...anchors]);
   const ungrouped = [], newSubFocuses = [];
   for (const [index, group] of answer.groups.entries()) {
     const label = `groups[${index}]`;
@@ -6965,7 +7149,7 @@ function validateSubFocusAnswer(answer, input2, { coerce = false, recordPass = t
       refuse(`${label} names ${JSON.stringify(group?.subFocusId)}, which is not a listed sub focus. Use an exact subFocusId from "subFocuses", or put the requests in "newGroups".`);
       continue;
     }
-    join14(group.subFocusId, take(group.anchors, `${label}.anchors`));
+    join15(group.subFocusId, take(group.anchors, `${label}.anchors`));
   }
   for (const [index, group] of answer.newGroups.entries()) {
     const label = `newGroups[${index}]`;
@@ -6982,7 +7166,7 @@ function validateSubFocusAnswer(answer, input2, { coerce = false, recordPass = t
     const asked = Array.isArray(group.anchors) ? group.anchors.length : 0;
     const anchors = take(group.anchors, `${label}.anchors`);
     if (same) {
-      join14(same, anchors);
+      join15(same, anchors);
       continue;
     }
     if (anchors.length < SUB_FOCUS_MIN_REQUESTS) {
@@ -7054,7 +7238,7 @@ function refreshNeeds({ dir = LEDGER_DIR, database, now = Date.now(), days = 14,
   };
 }
 function readInput(source) {
-  return JSON.parse(readFileSync10(source === "-" ? 0 : source, "utf8"));
+  return JSON.parse(readFileSync11(source === "-" ? 0 : source, "utf8"));
 }
 function textOption(args, name) {
   const index = args.indexOf(`--${name}`);
@@ -7068,7 +7252,7 @@ function option(args, name, fallback) {
   return value;
 }
 function openDatabase() {
-  const path4 = process.env.CLAUDE_MEM_DB ?? join11(DATA_DIR2, "claude-mem.db");
+  const path4 = process.env.CLAUDE_MEM_DB ?? join12(DATA_DIR2, "claude-mem.db");
   statSync6(path4);
   const { Database: Database3 } = createRequire(typeof __filename === "string" ? __filename : import.meta.url)("bun:sqlite");
   const database = new Database3(path4, { readonly: true, create: false });
@@ -7153,7 +7337,7 @@ function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now(), pri
   if (command2 === "apply") {
     const ledger = readLedger(dir);
     const next = applyDecisions(ledger.groups, readInput(args[0] ?? "-"), { database: db(), now, excludedPromptIds: ledger.agentWrittenPromptIds });
-    writeJsonAtomic(join11(dir, "request-groups.json"), next, { readHash: readHashOf(ledger, "request-groups.json") });
+    writeJsonAtomic(join12(dir, "request-groups.json"), next, { readHash: readHashOf(ledger, "request-groups.json") });
     return print2({ groups: Object.keys(next.groups).length, conversations: Object.keys(next.conversations).length });
   }
   if (command2 === "pending" || command2 === "show") {
@@ -7191,7 +7375,7 @@ function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now(), pri
     const previous = ledger.progress[reviewed.groupId];
     const unchanged = previous && JSON.stringify(storyFacts(previous)) === JSON.stringify(storyFacts(reviewed));
     const entry = { ...reviewed, checkedAt, changedAt: unchanged ? previous.changedAt ?? previous.checkedAt : checkedAt, readings: appendReading(ledger.progress[reviewed.groupId], { at: checkedAt, percent: reviewed.percent }) };
-    writeJsonAtomic(join11(dir, "progress", `${entry.groupId}.json`), entry, { readHash: readHashOf(ledger, `progress/${entry.groupId}.json`) });
+    writeJsonAtomic(join12(dir, "progress", `${entry.groupId}.json`), entry, { readHash: readHashOf(ledger, `progress/${entry.groupId}.json`) });
     return print2({
       recorded: entry.groupId,
       state: entry.state,
@@ -7218,7 +7402,7 @@ function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now(), pri
     }
     if (titled) {
       groups.updatedAt = iso3(now);
-      writeJsonAtomic(join11(dir, "request-groups.json"), groups, { readHash: readHashOf(ledger, "request-groups.json") });
+      writeJsonAtomic(join12(dir, "request-groups.json"), groups, { readHash: readHashOf(ledger, "request-groups.json") });
     }
     return print2({ titled, kept: answer.titles.length - titled });
   }
@@ -7263,7 +7447,7 @@ function runCli(argv, { dir = LEDGER_DIR, database = null, now = Date.now(), pri
       const current = [...new Set(pairs.slice(0, STORY_MERGE_PAIRS_MAX))].filter((pair) => typeof pair === "string" && /^pref_[a-f0-9]{12}:pref_[a-f0-9]{12}$/.test(pair) && pair.split(":").every((id) => available.has(id)));
       if (current.length) story.ruleMergePairs = current;
     }
-    writeJsonAtomic(join11(dir, "story.json"), story, { readHash: readHashOf(ledger, "story.json") });
+    writeJsonAtomic(join12(dir, "story.json"), story, { readHash: readHashOf(ledger, "story.json") });
     return print2({ recorded: "story", preferences: story.preferences.length, ...refused.length ? { refusedPreferences: refused } : {} });
   }
   const focusQuestion = () => {
@@ -7316,7 +7500,7 @@ var init_request_groups = __esm({
     init_data_dir();
     init_request_projection();
     DATA_DIR2 = resolveDataDir();
-    LEDGER_DIR = join11(DATA_DIR2, "work-view");
+    LEDGER_DIR = join12(DATA_DIR2, "work-view");
     AGENT_WRITTEN_PROMPTS_FILE = "agent-written-prompts.json";
     DAY_MS2 = 864e5;
     GOALS_STALE_MS = DAY_MS2;
@@ -7328,9 +7512,9 @@ var init_request_groups = __esm({
     LINK_KINDS = ["shared-work-list", "shared-request-id", "agent-judgment", "judge"];
     MAX_READINGS = 20;
     iso3 = (epoch2) => Number.isFinite(epoch2) && epoch2 > 0 ? new Date(epoch2).toISOString() : null;
-    groupIdFor = (anchorConversationKey) => `g_${createHash6("sha256").update(anchorConversationKey).digest("hex").slice(0, 12)}`;
+    groupIdFor = (anchorConversationKey) => `g_${createHash7("sha256").update(anchorConversationKey).digest("hex").slice(0, 12)}`;
     SESSION_COLUMNS = "SELECT id, platform_source, content_session_id, project, user_prompt, started_at_epoch FROM sdk_sessions";
-    bytesHash = (bytes2) => bytes2 === null ? "missing" : createHash6("sha256").update(bytes2).digest("hex");
+    bytesHash = (bytes2) => bytes2 === null ? "missing" : createHash7("sha256").update(bytes2).digest("hex");
     ledgerFileHash = (path4) => bytesHash(readBytes(path4));
     emptyGroups = () => ({ version: 1, updatedAt: null, conversations: {}, groups: {}, ignored: {} });
     isIsoOrNull = (value) => value === null || typeof value === "string" && Number.isFinite(Date.parse(value));
@@ -7352,12 +7536,12 @@ var init_request_groups = __esm({
       const asks = openingAsks(database, ledger, groupIds.flatMap(requests.conversations));
       return groupIds.map((groupId) => requestRecord(ledger, groupId, asks, requests.conversations(groupId)));
     };
-    otherPassHash = (ledger, groupIds, requests) => groupIds.length ? createHash6("sha256").update(JSON.stringify(groupIds.map((groupId) => [ledger.groups.groups[groupId].anchor, requests.basis(groupId)]).sort())).digest("hex").slice(0, 16) : null;
+    otherPassHash = (ledger, groupIds, requests) => groupIds.length ? createHash7("sha256").update(JSON.stringify(groupIds.map((groupId) => [ledger.groups.groups[groupId].anchor, requests.basis(groupId)]).sort())).digest("hex").slice(0, 16) : null;
     focusAreaRecord = (area) => ({ focusAreaId: area.focusAreaId, name: area.name, goal: area.goal, about: area.about, status: area.status });
     AREA_NAME_MAX = 80;
     AREA_SENTENCE_MAX = 300;
     SUB_FOCUS_AREA_MIN_REQUESTS = SUB_FOCUS_MIN_CARDS * SUB_FOCUS_MIN_REQUESTS;
-    subFocusPassHash = (ledger, groupIds) => createHash6("sha256").update(JSON.stringify(groupIds.map((groupId) => ledger.groups.groups[groupId].anchor).sort())).digest("hex").slice(0, 16);
+    subFocusPassHash = (ledger, groupIds) => createHash7("sha256").update(JSON.stringify(groupIds.map((groupId) => ledger.groups.groups[groupId].anchor).sort())).digest("hex").slice(0, 16);
     subFocusNameKey = (name) => name.toLowerCase().replace(/\s+/g, "");
     requireDeviceId = (localDeviceId2) => {
       if (typeof localDeviceId2 !== "string") throw new TypeError(`My Focus needs the worker's sync device id ("" when cloud sync never started).`);
@@ -7371,7 +7555,7 @@ var init_request_groups = __esm({
 });
 
 // src/services/work-view/request-groups-cli.mjs
-import { join as join13 } from "node:path";
+import { join as join14 } from "node:path";
 
 // src/integrations/harness-worker.ts
 import { existsSync as existsSync6, readFileSync as readFileSync4 } from "node:fs";
@@ -7531,13 +7715,13 @@ init_paths();
 init_SettingsDefaultsManager();
 init_request_groups();
 import { Database as Database2 } from "bun:sqlite";
-import { existsSync as existsSync13 } from "node:fs";
+import { existsSync as existsSync14 } from "node:fs";
 
 // src/services/work-view/shared-ledger-adapter.mjs
 init_request_groups();
-import { readFileSync as readFileSync11, readdirSync as readdirSync2, mkdirSync as mkdirSync5, renameSync as renameSync3, writeFileSync as writeFileSync3, unlinkSync as unlinkSync2, statSync as statSync7 } from "node:fs";
-import { join as join12 } from "node:path";
-import { createHash as createHash9, randomUUID as randomUUID3 } from "node:crypto";
+import { readFileSync as readFileSync12, readdirSync as readdirSync2, mkdirSync as mkdirSync5, renameSync as renameSync3, writeFileSync as writeFileSync3, unlinkSync as unlinkSync2, statSync as statSync7 } from "node:fs";
+import { join as join13 } from "node:path";
+import { createHash as createHash10, randomUUID as randomUUID3 } from "node:crypto";
 
 // src/services/work-view/agent-view.mjs
 init_request_projection();
@@ -8217,7 +8401,7 @@ init_request_projection();
 init_work_product();
 
 // src/services/work-view/human-copy.mjs
-import { createHash as createHash7 } from "node:crypto";
+import { createHash as createHash8 } from "node:crypto";
 var HUMAN_COPY_MAX_CHARS = 18e3;
 function text4(value, max) {
   if (typeof value !== "string") return "";
@@ -8304,7 +8488,7 @@ function humanCopyFingerprint(input2) {
       observations: stream.observations.map(({ title, summary }) => ({ title, summary })).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
     }))
   };
-  return createHash7("sha256").update(JSON.stringify(meaningful)).digest("hex");
+  return createHash8("sha256").update(JSON.stringify(meaningful)).digest("hex");
 }
 function exactKeys(object4, keys, label) {
   if (!object4 || typeof object4 !== "object" || Array.isArray(object4) || Object.keys(object4).length !== keys.length || keys.some((key) => !Object.hasOwn(object4, key))) throw new TypeError(`${label} has an invalid shape.`);
@@ -8379,7 +8563,7 @@ var REVIEW_STACK_IMPORT_LIMIT = 12;
 var REVIEW_STACK_IMAGE_BYTES = 160 * 1024;
 
 // src/services/work-view/review-stack-schema.ts
-import { createHash as createHash8 } from "node:crypto";
+import { createHash as createHash9 } from "node:crypto";
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -28100,7 +28284,7 @@ function date4(params) {
 
 // src/services/work-view/review-stack-schema.ts
 init_shared_records();
-var hexDigest = (value) => createHash8("sha256").update(value).digest("hex");
+var hexDigest = (value) => createHash9("sha256").update(value).digest("hex");
 var cardId = (key) => "weekly-" + hexDigest(key);
 var cardIdPattern = /^weekly-[a-f0-9]{64}$/;
 var uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -29224,7 +29408,7 @@ function isTransientSqliteBusy(error62) {
 }
 
 // src/services/work-view/shared-ledger-adapter.mjs
-var digest2 = (value) => createHash9("sha256").update(canonicalJson(value ?? null)).digest("hex");
+var digest2 = (value) => createHash10("sha256").update(canonicalJson(value ?? null)).digest("hex");
 var MAX_FILE_BYTES = 8 * 1024 * 1024;
 var transientFileCodes = /* @__PURE__ */ new Set(["ENOSPC", "EDQUOT", "EBUSY", "EAGAIN", "EINTR", "EMFILE", "ENFILE"]);
 function isTransientFileFailure(error62) {
@@ -29235,7 +29419,7 @@ var fixedFiles = ["request-groups.json", "story.json", "refresh.json", "agent-wr
 var fileKinds = (name) => name === "request-groups.json" ? ["group", "ignored"] : name === "story.json" ? ["story"] : name === "refresh.json" ? ["refresh"] : name === "agent-written-prompts.json" ? ["exclusion"] : /^progress\/g_[a-f0-9]{12}\.json$/.test(name) ? ["progress"] : [];
 function load(path4) {
   try {
-    const raw = readFileSync11(path4);
+    const raw = readFileSync12(path4);
     if (raw.byteLength > MAX_FILE_BYTES) throw new RangeError("Shared My Work file is over the local import limit");
     return JSON.parse(raw.toString("utf8"));
   } catch (error62) {
@@ -29248,11 +29432,11 @@ function observedFileHash(path4) {
     return digest2(load(path4));
   } catch (error62) {
     if (!(error62 instanceof SyntaxError)) throw error62;
-    return `unparsed:${createHash9("sha256").update(readFileSync11(path4)).digest("hex")}`;
+    return `unparsed:${createHash10("sha256").update(readFileSync12(path4)).digest("hex")}`;
   }
 }
 function writeTemporary(path4, value) {
-  mkdirSync5(join12(path4, ".."), { recursive: true });
+  mkdirSync5(join13(path4, ".."), { recursive: true });
   const temp = `${path4}.${randomUUID3()}.shared.tmp`;
   try {
     writeFileSync3(temp, `${JSON.stringify(value, null, 2)}
@@ -29386,7 +29570,7 @@ var SharedLedgerAdapter = class {
     const bases = Object.fromEntries([...knownKeys].map((key) => [key, shared.records.get(key)?.hash ?? prior.bases[key] ?? null]));
     this.db.prepare(`INSERT INTO my_work_file_state(name, observed_hash, bases, keys_json, pending_json, pending_delete) VALUES(?, ?, ?, ?, ?, ?)
       ON CONFLICT(name) DO UPDATE SET observed_hash=excluded.observed_hash, bases=excluded.bases,
-      keys_json=excluded.keys_json, pending_json=excluded.pending_json, pending_delete=excluded.pending_delete`).run(name, pending ? prior.observed_hash ?? observedFileHash(join12(this.directory, name)) : digest2(value), JSON.stringify(bases), JSON.stringify(keys), pending ? JSON.stringify(value) : null, Number(pending && pendingDelete));
+      keys_json=excluded.keys_json, pending_json=excluded.pending_json, pending_delete=excluded.pending_delete`).run(name, pending ? prior.observed_hash ?? observedFileHash(join13(this.directory, name)) : digest2(value), JSON.stringify(bases), JSON.stringify(keys), pending ? JSON.stringify(value) : null, Number(pending && pendingDelete));
   }
   localLedger() {
     try {
@@ -29394,7 +29578,7 @@ var SharedLedgerAdapter = class {
     } catch {
       const safe = (name, fallback) => {
         try {
-          return load(join12(this.directory, name)) ?? fallback;
+          return load(join13(this.directory, name)) ?? fallback;
         } catch {
           return fallback;
         }
@@ -29402,7 +29586,7 @@ var SharedLedgerAdapter = class {
       const groups = safe("request-groups.json", { groups: {}, conversations: {}, ignored: {} });
       const progress = {};
       try {
-        for (const name of readdirSync2(join12(this.directory, "progress"))) if (/^g_[a-f0-9]{12}\.json$/.test(name)) {
+        for (const name of readdirSync2(join13(this.directory, "progress"))) if (/^g_[a-f0-9]{12}\.json$/.test(name)) {
           const value = safe(`progress/${name}`, null);
           if (value) progress[name.slice(0, -5)] = value;
         }
@@ -29420,12 +29604,12 @@ var SharedLedgerAdapter = class {
   signature(captureActivity, dataVersion = this.db.prepare("PRAGMA data_version").get()) {
     const names = [...fixedFiles, "human-copy.json"];
     try {
-      names.push(...readdirSync2(join12(this.directory, "progress")).filter((name) => /^g_[a-f0-9]{12}\.json$/.test(name)).map((name) => `progress/${name}`));
+      names.push(...readdirSync2(join13(this.directory, "progress")).filter((name) => /^g_[a-f0-9]{12}\.json$/.test(name)).map((name) => `progress/${name}`));
     } catch {
     }
     const files = names.sort().map((name) => {
       try {
-        const stat = statSync7(join12(this.directory, name));
+        const stat = statSync7(join13(this.directory, name));
         return [name, stat.ino, stat.size, stat.mtimeMs];
       } catch {
         return [name, "missing"];
@@ -29487,7 +29671,7 @@ var SharedLedgerAdapter = class {
     try {
       this.db.transaction(() => {
         const prior = this.state(name);
-        if (readHash !== void 0 && (prior.pending_json !== null || ledgerFileHash(join12(this.directory, name)) !== readHash)) {
+        if (readHash !== void 0 && (prior.pending_json !== null || ledgerFileHash(join13(this.directory, name)) !== readHash)) {
           throw new Error(`Shared My Work: ${name} changed since this command read it (another writer saved a newer version${prior.pending_json !== null ? ", which is still being written to the file" : ""}), so this write was not saved: no shared record and no file were written. Run the command again.`);
         }
         const shared = this.shared();
@@ -29576,7 +29760,7 @@ var SharedLedgerAdapter = class {
     let temporary = null;
     try {
       const value = redactJsonStrings(stage.value);
-      const path4 = join12(this.directory, stage.name);
+      const path4 = join13(this.directory, stage.name);
       if (writeFile && value !== null) temporary = writeTemporary(path4, value);
       this.db.transaction(() => {
         if (this.state(stage.name).pending_json !== JSON.stringify(value)) return;
@@ -29636,11 +29820,11 @@ var SharedLedgerAdapter = class {
       if (this.state(name).pending_json !== JSON.stringify(redactJsonStrings(value))) return false;
       if (value === null) {
         try {
-          unlinkSync2(join12(this.directory, name));
+          unlinkSync2(join13(this.directory, name));
         } catch (error62) {
           if (error62.code !== "ENOENT") throw error62;
         }
-      } else rawWrite(join12(this.directory, name), value);
+      } else rawWrite(join13(this.directory, name), value);
       this.remember(name, value, updates, shared ?? this.shared(), false);
       return true;
     }).immediate();
@@ -29665,18 +29849,18 @@ var SharedLedgerAdapter = class {
   finishPendingFile(name) {
     return this.db.transaction(() => {
       const prior = this.state(name);
-      const current = load(join12(this.directory, name));
+      const current = load(join13(this.directory, name));
       if (prior.pending_json === null) return current;
       const originallyPending = JSON.parse(prior.pending_json);
       const pending = redactJsonStrings(originallyPending);
       if (current !== void 0 && digest2(current) !== prior.observed_hash && digest2(current) !== digest2(originallyPending) && digest2(current) !== digest2(pending)) throw new Error("Local file changed during an unfinished shared write");
       if (prior.pending_delete) {
         try {
-          unlinkSync2(join12(this.directory, name));
+          unlinkSync2(join13(this.directory, name));
         } catch (error62) {
           if (error62.code !== "ENOENT") throw error62;
         }
-      } else rawWrite(join12(this.directory, name), pending);
+      } else rawWrite(join13(this.directory, name), pending);
       this.remember(name, pending, this.updatesForFile(name, pending), this.shared(), false);
       return pending;
     }).immediate();
@@ -29747,13 +29931,13 @@ var SharedLedgerAdapter = class {
     let transientFileFailure = false;
     const names = [.../* @__PURE__ */ new Set([...fixedFiles, ...this.db.prepare("SELECT name FROM my_work_file_state").all().map((row) => row.name)])];
     try {
-      names.push(...readdirSync2(join12(this.directory, "progress")).filter((name) => /^g_[a-f0-9]{12}\.json$/.test(name)).map((name) => `progress/${name}`));
+      names.push(...readdirSync2(join13(this.directory, "progress")).filter((name) => /^g_[a-f0-9]{12}\.json$/.test(name)).map((name) => `progress/${name}`));
     } catch (error62) {
       if (error62.code !== "ENOENT") throw error62;
     }
     for (const name of names) {
       try {
-        const current = this.state(name).pending_json !== null ? this.finishPendingFile(name) : load(join12(this.directory, name));
+        const current = this.state(name).pending_json !== null ? this.finishPendingFile(name) : load(join13(this.directory, name));
         if ((current !== void 0 || this.state(name).observed_hash !== null) && digest2(current) !== this.state(name).observed_hash) {
           const finish = this.beforeWrite(name, current ?? null);
           const finished = finish?.({ writeFile: digest2(current) !== digest2(finish.value) });
@@ -29783,7 +29967,7 @@ var SharedLedgerAdapter = class {
       if (value == null || this.errors.some((error62) => error62.file === name)) continue;
       const kinds = fileKinds(name);
       if (!shared.records.size || ![...shared.records.values()].some((record2) => kinds.includes(record2.kind))) continue;
-      if (digest2(load(join12(this.directory, name))) === digest2(value)) {
+      if (digest2(load(join13(this.directory, name))) === digest2(value)) {
         const prior = this.state(name);
         if (this.tombstoneKeys(name, shared).some((key) => prior.bases[key] !== shared.records.get(key).hash)) {
           this.remember(name, value, this.updatesForFile(name, value), shared, false);
@@ -29797,7 +29981,7 @@ var SharedLedgerAdapter = class {
       if (!record2.deleted) continue;
       const name = record2.kind === "story" && record2.key === "current" ? "story.json" : record2.kind === "progress" && /^g_[a-f0-9]{12}$/.test(record2.key) ? `progress/${record2.key}.json` : null;
       if (!name || this.errors.some((error62) => error62.file === name)) continue;
-      if (load(join12(this.directory, name)) === void 0) {
+      if (load(join13(this.directory, name)) === void 0) {
         if (this.state(name).bases[sharedRecordKey(record2.kind, record2.key)] !== record2.hash) this.remember(name, null, [], shared, false);
         continue;
       }
@@ -29807,7 +29991,7 @@ var SharedLedgerAdapter = class {
     let copies = {}, copyHash = null;
     if (captureActivity) {
       try {
-        copies = load(join12(this.directory, "human-copy.json"))?.entries ?? {};
+        copies = load(join13(this.directory, "human-copy.json"))?.entries ?? {};
         copyHash = digest2(copies);
       } catch (error62) {
         this.errors.push({ file: "human-copy.json", message: String(error62.message) });
@@ -29931,7 +30115,7 @@ async function saveFocus(body) {
   if (!response.ok) throw new Error(`worker refused /api/work-view/focus/router: ${response.status} ${text6}`);
   return JSON.parse(text6);
 }
-var settings = SettingsDefaultsManager.loadFromFile(join13(resolveDataDir(), "settings.json"), true, { readOnly: true });
+var settings = SettingsDefaultsManager.loadFromFile(join14(resolveDataDir(), "settings.json"), true, { readOnly: true });
 var localDeviceId = settings.CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID ?? "";
 var sharedDatabase = null;
 var stopSharedWriter = null;
@@ -29939,17 +30123,17 @@ var writes = [];
 var command = process.argv[2];
 var writesLedger = ["apply", "record-progress", "record-titles", "record-story"].includes(command) || command === "judge" && process.argv.includes("--apply");
 function openSharedWriter() {
-  sharedDatabase = new Database2(join13(resolveDataDir(), "claude-mem.db"), { readwrite: true, create: false });
+  sharedDatabase = new Database2(join14(resolveDataDir(), "claude-mem.db"), { readwrite: true, create: false });
   sharedDatabase.exec(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
   let adapter;
   try {
-    localDeviceId = ensureLocalDeviceIdentity(sharedDatabase, join13(resolveDataDir(), "settings.json"), localDeviceId);
-    adapter = new SharedLedgerAdapter(sharedDatabase, { directory: join13(resolveDataDir(), "work-view"), deviceId: localDeviceId });
+    localDeviceId = ensureLocalDeviceIdentity(sharedDatabase, join14(resolveDataDir(), "settings.json"), localDeviceId);
+    adapter = new SharedLedgerAdapter(sharedDatabase, { directory: join14(resolveDataDir(), "work-view"), deviceId: localDeviceId });
   } catch (error62) {
     if (!isTransientSqliteBusy(error62)) throw error62;
     throw new Error(`Another writer held the claude-mem database for longer than ${SQLITE_BUSY_TIMEOUT_MS} ms while this command prepared its shared write (device identity and file-state table), so nothing was saved. Run the command again.`, { cause: error62 });
   }
-  stopSharedWriter = registerSharedFileWriter(join13(resolveDataDir(), "work-view"), (name, value, options) => {
+  stopSharedWriter = registerSharedFileWriter(join14(resolveDataDir(), "work-view"), (name, value, options) => {
     let finish;
     try {
       finish = adapter.beforeWrite(name, value, options);
@@ -29981,7 +30165,7 @@ var print = (value) => {
 `;
 };
 try {
-  if (settings.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === "true" && writesLedger && existsSync13(join13(resolveDataDir(), "claude-mem.db"))) openSharedWriter();
+  if (settings.CLAUDE_MEM_WORK_VIEW_SHARED_STATE === "true" && writesLedger && existsSync14(join14(resolveDataDir(), "claude-mem.db"))) openSharedWriter();
   await runCli(process.argv.slice(2), { saveFocus, localDeviceId, print });
 } catch (error62) {
   console.error(error62.message);

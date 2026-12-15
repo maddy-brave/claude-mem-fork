@@ -58,6 +58,9 @@ function buildRoutes(session: ActiveSession, startSession: (s: ActiveSession) =>
     getSession: () => active,
     getMessageBuffer: () => ({ getPendingCount: () => 1, peekTypes: () => [] }),
     removeSessionImmediate: () => { active = undefined; },
+    // Upstream handleGeneratorExit discards buffered work on a quota or auth
+    // abort and calls this without optional chaining.
+    discardBufferedWork: () => 0,
   };
   return new SessionRoutes(
     sessionManager as any,

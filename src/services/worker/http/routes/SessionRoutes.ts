@@ -29,6 +29,7 @@ import { USER_SETTINGS_PATH, ensureObserverSessionsDir } from '../../../../share
 import { getProjectContext, isProjectKeySource } from '../../../../utils/project-name.js';
 import { isProjectExcluded } from '../../../../utils/project-filter.js';
 import { startGeneratorWithProvider } from '../../session/GeneratorRunner.js';
+import { oauthTokenPool } from '../../../../shared/oauth-token-pool.js';
 import { captureEvent } from '../../../telemetry/telemetry.js';
 import { recordWorkStatePrompt, recordWorkStatePrivacy } from '../../../telemetry/work-state.js';
 import { firstPartySkillFromSlashPrompt } from '../../../telemetry/skill-id.js';
@@ -49,6 +50,7 @@ import { findClaudeExecutable, isClaudeExecutableUnspawnable } from '../../../..
 import {
   tryAdmitQuotaProbe,
   releaseQuotaProbe,
+  clearQuotaCooldown,
   getQuotaCooldown,
   isQuotaCooldownActive,
   cooldownAppliesToCurrentAccount,
@@ -618,6 +620,21 @@ export class SessionRoutes extends BaseRouteHandler {
         ...(hostCwd ? { hostCwd } : {}),
         ...(claudeProfile ? { claudeProfile } : {}),
       };
+      // WINDOWS-FORK (P4): a breaker left over from a single token's refusal must
+      // not hold the provider shut while another pool token is healthy.
+      if (
+        selectedProvider === 'claude' &&
+        getQuotaCooldown(selectedProvider, scopeContext) &&
+        oauthTokenPool.hasHealthyToken()
+      ) {
+        clearQuotaCooldown(selectedProvider, scopeContext);
+        logger.warn('SESSION', 'Cleared the provider quota breaker because a healthy pool token exists', {
+          sessionId: sessionDbId,
+          source,
+          provider: selectedProvider,
+          healthyTokenId: oauthTokenPool.firstHealthyId(),
+        });
+      }
       const admission = tryAdmitQuotaProbe(selectedProvider, undefined, scopeContext);
       // The primary Claude credential is held: run on the quota-fallback one
       // (dispatch logs the switch). No probe claim is taken; the primary's own

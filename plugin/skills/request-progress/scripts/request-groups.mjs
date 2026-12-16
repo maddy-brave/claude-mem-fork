@@ -3538,10 +3538,10 @@ function submoduleLeaf(info, repoRoot) {
   if (!relative || relative === ".." || relative.startsWith(`..${path2.sep}`) || path2.isAbsolute(relative)) return null;
   return relative.split(path2.sep).join("/");
 }
-function getProjectContext(cwd, platform = process.platform) {
-  return getProjectContextWithRoot(cwd, platform).context;
+function getProjectContext(cwd, platform = process.platform, knownRepoRoot) {
+  return getProjectContextWithRoot(cwd, platform, knownRepoRoot).context;
 }
-function getProjectContextWithRoot(cwd, platform = process.platform) {
+function getProjectContextWithRoot(cwd, platform = process.platform, knownRepoRoot) {
   if (!cwd || cwd.trim() === "") {
     const fallback = getProjectName(cwd, platform);
     return {
@@ -3550,7 +3550,7 @@ function getProjectContextWithRoot(cwd, platform = process.platform) {
     };
   }
   const expandedCwd = expandHome(cwd, platform);
-  const repoRoot = findGitRepoRoot(expandedCwd);
+  const repoRoot = knownRepoRoot ?? findGitRepoRoot(expandedCwd);
   const pathContext = getPathProjectContext(cwd, expandedCwd, repoRoot);
   const slug = repoRoot ? gitRemoteProjectSlug(repoRoot) : null;
   const derivedContext = slug ? withPrimaryKey(pathContext, slug, "git-remote") : pathContext;
@@ -5744,7 +5744,7 @@ __export(request_judge_exports, {
 import { readFileSync as readFileSync10 } from "node:fs";
 import { join as join11 } from "node:path";
 function packageVersion() {
-  if (true) return "17.4.1-fork.1";
+  if (true) return "17.4.1-fork.2";
   try {
     return JSON.parse(readFileSync10(new URL("../../../package.json", import.meta.url), "utf8")).version || "0.0.0-dev";
   } catch {

@@ -4,8 +4,9 @@
 // checkout's root, so it now passes it to the project-name functions and the
 // probes are gone, and it yields to the event loop between checkouts.
 //
-// This file pins four things:
+// This file pins five things:
 //   - the sync probe count no longer grows with the number of worktrees;
+//   - the main repository takes no probe either, unless it is bare;
 //   - the adoption result is the one fork.1 produced for the same fixture;
 //   - a live checkout is never mistaken for an orphan (the data-impact risk of
 //     a wrong hint: live rows adopted into the parent and queued for sync);
@@ -276,11 +277,11 @@ describe('sweep probe count (fork.2 root hint)', () => {
 
     expect(small.result.scannedWorktrees).toBe(4);
     expect(large.result.scannedWorktrees).toBe(12);
-    // The counter must reach project-name.ts: the main repository is still probed.
-    expect(small.syncProbes).toBeGreaterThanOrEqual(1);
+    // The main repository is hinted too, so a sweep of hinted checkouts spawns
+    // nothing. The tests below show that the counter reaches project-name.ts.
     // fork.1 gave 2 + 3N: 14 and 38.
-    expect(small.syncProbes).toBe(large.syncProbes);
-    expect(large.syncProbes).toBeLessThanOrEqual(2);
+    expect(small.syncProbes).toBe(0);
+    expect(large.syncProbes).toBe(0);
   }, 120_000);
 
   it('probes each existing recorded checkout of an orphan key once', async () => {
@@ -289,9 +290,9 @@ describe('sweep probe count (fork.2 root hint)', () => {
     const { result, syncProbes } = await sweep(fx);
 
     expect(result.orphanedWorktrees).toEqual([ORPHAN_KEY]);
-    expect(syncProbes).toBeGreaterThanOrEqual(orphanCwds);
+    // One probe per recorded folder and none for the main repository.
     // fork.1 gave 2 + 3N + C = 24.
-    expect(syncProbes).toBeLessThanOrEqual(2 + orphanCwds);
+    expect(syncProbes).toBe(orphanCwds);
   }, 120_000);
 
   it('reports how many live checkouts were hinted and how many probed, at debug level', async () => {
@@ -343,10 +344,10 @@ describe('checkouts the hint must not be trusted for', () => {
     expect(result.errors).toEqual([]);
     expect(result.scannedWorktrees).toBe(4);
     expect(result.mergedBranches).toContain('merged-gone');
-    // Main repository: 2. The missing directory misses the `.git` guard and is
-    // probed for the live key set (2) and as a merged target (1), never one
-    // probe only. fork.1 gave 2 + 3 * 4 = 14.
-    expect(syncProbes).toBe(2 + 3);
+    // The main repository is hinted: 0. The missing directory misses the `.git`
+    // guard and is probed for the live key set (2) and as a merged target (1),
+    // never one probe only. fork.1 gave 2 + 3 * 4 = 14.
+    expect(syncProbes).toBe(3);
     // No `.git`, no repository above it: the folder name is the key, as before.
     expect(mergedInto(fx.dbPath, goneObservation)).toBe(PARENT);
   }, 120_000);
@@ -368,7 +369,7 @@ describe('checkouts the hint must not be trusted for', () => {
 
     expect(result.errors).toEqual([]);
     expect(result.mergedBranches).toContain('merged-inner');
-    expect(syncProbes).toBe(2 + 3);
+    expect(syncProbes).toBe(3);
     expect(mergedInto(fx.dbPath, innerObservation)).toBeNull();
   }, 120_000);
 });
@@ -475,10 +476,10 @@ describe('the sweep keeps the event loop turning between probes', () => {
     const longestProbe = Math.max(...probeDurations);
     expect(requests).toBeGreaterThan(0);
     // A real git spawn takes 100 ms or more here, so the bound is relative to the
-    // longest probe the sweep made. The main repository takes two probes in a
-    // row, so two probes, one more for scheduling noise and a fixed margin is the
-    // most the loop may be held. fork.1 held it for every probe at once, so the
-    // bound still fails by a wide margin without the yields.
+    // longest probe the sweep made. A yield separates every two probes, so one
+    // probe is the most the loop is held. Two more for scheduling noise and a
+    // fixed margin keep the test steady. fork.1 held it for every probe at once,
+    // so the bound still fails by a wide margin without the yields.
     expect(slowest).toBeLessThan(longestProbe * 3 + 100);
     expect(slowestTickGap).toBeLessThan(longestProbe * 3 + 100);
   }, 120_000);
@@ -488,9 +489,9 @@ describe('the sweep turns the event loop between its blocking probes', () => {
   // The latency bound above cannot see one missing yield: two probes in a row
   // already fit under it. This test records the loop turn of every probe, so
   // each yield is checked on its own. Two probes in one turn mean no yield ran
-  // between them. The two probes for the main repository are the one pair the
-  // sweep still runs back to back.
-  it('runs no two probes in one loop turn except the two for the main repository', async () => {
+  // between them. The main repository is hinted and takes no probe, so no pair
+  // may share a turn.
+  it('runs no two probes in one loop turn', async () => {
     const orphanCwds = 3;
     const unhinted = 3;
     const fx = buildFixture(3, orphanCwds, unhinted);
@@ -514,6 +515,46 @@ describe('the sweep turns the event loop between its blocking probes', () => {
         sameTurn.push(`${path.basename(runs[i - 1].cwd)} then ${path.basename(runs[i].cwd)}`);
       }
     }
-    expect(sameTurn).toEqual([`${PARENT} then ${PARENT}`]);
+    expect(sameTurn).toEqual([]);
+  }, 120_000);
+});
+
+describe('the main repository hint', () => {
+  // The two lookups for the main repository run once per repository in a sweep
+  // and were the only probes left on the normal path. A repository that holds its
+  // own `.git` names itself as its toplevel, so they are skipped. A bare
+  // repository has no `.git` and gets no hint, so it keeps its probe. A
+  // non-bare repository with an unknown root is the same case: both conditions
+  // read the same `.git` entry, so the bare test covers it.
+  const probesIn = (folder: string) => revParseRuns()
+    .filter(run => path.resolve(run.cwd).toLowerCase() === path.resolve(folder).toLowerCase());
+
+  it('spawns no lookup for a non-bare main repository and keeps its key', async () => {
+    const fx = buildFixture(2, 0);
+    const { result, syncProbes } = await sweep(fx);
+
+    expect(result.errors).toEqual([]);
+    expect(result.parentProject).toBe(PARENT);
+    expect(probesIn(fx.mainRepo)).toEqual([]);
+    expect(syncProbes).toBe(0);
+  }, 120_000);
+
+  it('still probes a bare main repository', async () => {
+    const root = newRoot();
+    const bare = path.join(root, 'alpha.git');
+    const dataDirectory = path.join(root, 'data');
+    mkdirSync(dataDirectory, { recursive: true });
+    realChildProcessSnapshot.execFileSync('git', ['clone', '-q', '--bare', repoTemplate, bare], { stdio: 'ignore' });
+    git(bare, 'worktree', 'add', '-q', '-b', 'topic', path.join(root, 'alpha-topic'));
+    new SessionStore(path.join(dataDirectory, 'claude-mem.db')).close();
+
+    resetProbes();
+    const result = await adoptMergedWorktrees({ repoPath: bare, dataDirectory });
+
+    expect(result.errors).toEqual([]);
+    // No `.git` in the bare folder: the layout names the project, and the folder
+    // takes the one lookup for the current key, as before.
+    expect(result.parentProject).toBe('alpha');
+    expect(probesIn(bare).length).toBe(1);
   }, 120_000);
 });

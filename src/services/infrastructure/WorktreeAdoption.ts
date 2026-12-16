@@ -573,12 +573,16 @@ export async function adoptMergedWorktrees(opts: {
   // A bare repository has no `.git` of its own; its worktrees key under the
   // same name detectWorktree gives it (`app.git` → `app`, `app/.bare` → `app`).
   const mainRepoIsBare = mainRepo !== null && !existsSync(path.join(mainRepo, '.git'));
+  // A repository that holds its own `.git` is its own toplevel, so the two
+  // lookups below skip the blocking `git rev-parse --show-toplevel` (fork.2).
+  // A bare repository never gets a hint and keeps the probe.
+  const mainRepoRoot = mainRepo !== null && !mainRepoIsBare ? knownCheckoutRoot(mainRepo) : undefined;
   const parentProject = !mainRepo
     ? ''
     : mainRepoIsBare
       ? bareRepositoryProjectName(mainRepo) ?? ''
-      : getPathModeProjectContext(mainRepo).primary;
-  const currentProject = mainRepo ? getProjectContext(mainRepo).primary : '';
+      : getPathModeProjectContext(mainRepo, undefined, mainRepoRoot).primary;
+  const currentProject = mainRepo ? getProjectContext(mainRepo, undefined, mainRepoRoot).primary : '';
 
   const result: AdoptionResult = {
     repoPath: mainRepo ?? startCwd,

@@ -20,6 +20,20 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise(resolve => setImmediate(resolve));
 }
 
+/**
+ * The root to pass to the project-name functions in place of a
+ * `git rev-parse --show-toplevel` spawn, which blocks the worker's one thread
+ * until git exits (fork.2). A checkout that holds its own `.git` entry names
+ * itself as its toplevel; a stale `.git` file makes git fail and the probe falls
+ * back to that same folder. Anything else keeps the probe: a missing directory,
+ * an empty submodule tree (git run there returns the superproject) and a folder
+ * with no `.git` that sits inside another repository (git run there returns that
+ * repository, so a hint would key it on its own name).
+ */
+function knownCheckoutRoot(checkout: string): string | undefined {
+  return existsSync(path.join(checkout, '.git')) ? checkout : undefined;
+}
+
 export interface AdoptionResult {
   repoPath: string;
   parentProject: string;
@@ -321,14 +335,14 @@ function parseWorktreeFields(fields: string[]): WorktreeEntry[] {
  * common in repo names, so `my_app/%` would also match another repo's
  * `myXapp/...`.
  */
-function listOrphanProjectKeys(
+async function listOrphanProjectKeys(
   db: import('bun:sqlite').Database,
   parentProject: string,
   liveWorktreeProjects: Set<string>,
   /** False narrows to keys still awaiting adoption, for reporting. */
   includeAlreadyAdopted: boolean,
   writerEvidence: WriterEvidence
-): string[] {
+): Promise<string[]> {
   const prefix = `${parentProject}/`;
   // '0' is the byte after '/', so [prefix, upperBound) is exactly the children.
   const upperBound = `${parentProject}0`;
@@ -350,15 +364,19 @@ function listOrphanProjectKeys(
       WHERE project >= ? AND project < ? ${adoptedClause}`
   ).all(...params) as Array<{ project: string }>;
 
-  return rows
+  const candidates = rows
     .map(r => r.project)
     .filter(project => {
       if (liveWorktreeProjects.has(project)) return false;
       // Nested submodules key on their path under the superproject, so a
       // composite is not always one level deep (#2842).
       return project.length > prefix.length;
-    })
-    .filter(project => wasWrittenUnderRepository(db, project, parentProject, writerEvidence));
+    });
+  const orphans: string[] = [];
+  for (const project of candidates) {
+    if (await wasWrittenUnderRepository(db, project, parentProject, writerEvidence)) orphans.push(project);
+  }
+  return orphans;
 }
 
 /** What this database can tell about who wrote a key (older schemas lack some of it). */
@@ -416,12 +434,12 @@ function readWriterEvidence(
  *   one through sync. Newer rows without a recorded checkout (an import, say)
  *   have an unknown writer and stay where they are.
  */
-function wasWrittenUnderRepository(
+async function wasWrittenUnderRepository(
   db: import('bun:sqlite').Database,
   candidateKey: string,
   parentProject: string,
   evidence: WriterEvidence
-): boolean {
+): Promise<boolean> {
   if (evidence.sessionCwd) {
     const keySource = evidence.sessionKeySource ? 'project_key_source' : 'NULL';
     const checkouts = db.prepare(
@@ -429,12 +447,16 @@ function wasWrittenUnderRepository(
         WHERE project = ? AND cwd IS NOT NULL AND cwd != ''`
     ).all(candidateKey) as Array<{ cwd: string; key_source: string | null }>;
     if (checkouts.length > 0) {
-      return checkouts.every(({ cwd, key_source }) => {
+      for (const { cwd, key_source } of checkouts) {
         if (key_source !== null && key_source !== 'path') return false;
-        if (!existsSync(cwd)) return true;
+        if (!existsSync(cwd)) continue;
+        // A recorded cwd may be a subdirectory of its checkout, so no root is
+        // known and the probe stays. The yield bounds the block to one spawn.
+        await yieldToEventLoop();
         const context = getPathModeProjectContext(cwd);
-        return context.primary === parentProject || context.parent === parentProject;
-      });
+        if (context.primary !== parentProject && context.parent !== parentProject) return false;
+      }
+      return true;
     }
   }
 
@@ -705,21 +727,50 @@ export async function adoptMergedWorktrees(opts: {
         // Submodules also keep every key they still read: a collapsed legacy
         // composite is shared between live checkouts, not orphaned. Worktrees
         // don't: a doubled `<repo>/<repo>` key is meant to fold into the repo (#3641).
-        const liveWorktreeProjects = new Set([
-          currentProject,
-          ...[...childWorktrees.map(w => w.path), ...submoduleCheckouts].flatMap(checkout => [
-            getPathModeProjectContext(checkout).primary,
-            getProjectContext(checkout).primary,
-          ]),
-          ...submoduleCheckouts.flatMap(checkout => getPathModeProjectContext(checkout).allProjects),
-        ]);
-        orphanProjects = listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, false, writerEvidence);
+        //
+        // The root of every checkout is already known from `git worktree list`
+        // and the submodule list, so it is passed in place of a blocking
+        // `git rev-parse --show-toplevel` per lookup (fork.2). The sweep yields
+        // before each checkout so a request is served between them.
+        const liveWorktreeProjects = new Set<string>([currentProject]);
+        const submoduleCheckoutSet = new Set(submoduleCheckouts);
+        let hinted = 0;
+        let probed = 0;
+        for (const checkout of [...childWorktrees.map(w => w.path), ...submoduleCheckouts]) {
+          await yieldToEventLoop();
+          const knownRoot = knownCheckoutRoot(checkout);
+          if (knownRoot) hinted++; else probed++;
+          const pathContext = getPathModeProjectContext(checkout, undefined, knownRoot);
+          liveWorktreeProjects.add(pathContext.primary);
+          // Unhinted lookups each block on a git spawn: never run two back to back.
+          if (!knownRoot) await yieldToEventLoop();
+          liveWorktreeProjects.add(getProjectContext(checkout, undefined, knownRoot).primary);
+          if (submoduleCheckoutSet.has(checkout)) {
+            for (const key of pathContext.allProjects) liveWorktreeProjects.add(key);
+          }
+        }
+        logger.debug('SYSTEM', 'Worktree adoption resolved live checkouts', {
+          repoPath: mainRepo,
+          checkouts: hinted + probed,
+          hinted,
+          probed,
+        });
+        orphanProjects = await listOrphanProjectKeys(db, parentProject, liveWorktreeProjects, false, writerEvidence);
         result.orphanedWorktrees = orphanProjects;
       }
     }
 
+    // Hinted like the live set above. A target that falls back to the probe
+    // yields first, so blocking spawns never run back to back.
+    const mergedTargets: Array<{ project: string; label: string }> = [];
+    for (const wt of targets) {
+      const knownRoot = knownCheckoutRoot(wt.path);
+      if (!knownRoot) await yieldToEventLoop();
+      mergedTargets.push({ project: getPathModeProjectContext(wt.path, undefined, knownRoot).primary, label: wt.path });
+    }
+
     const adoptionTargets: Array<{ project: string; label: string }> = [
-      ...targets.map(wt => ({ project: getPathModeProjectContext(wt.path).primary, label: wt.path })),
+      ...mergedTargets,
       ...orphanProjects.map(project => ({ project, label: `${project} (worktree removed)` })),
     ]
       // A worktree named after its repo writes to the repo key itself (#3641);

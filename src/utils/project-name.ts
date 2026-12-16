@@ -386,17 +386,27 @@ function submoduleLeaf(info: WorktreeInfo, repoRoot: string): string | null {
   return relative.split(path.sep).join('/');
 }
 
+/**
+ * `knownRepoRoot` is a checkout root the caller already holds, for example from
+ * `git worktree list`. It replaces the `git rev-parse --show-toplevel` spawn,
+ * which blocks the calling thread until git exits (fork.2, worktree adoption
+ * sweep). It is trusted, not checked: pass it only for a directory that is its
+ * own toplevel, such as one that holds its own `.git` entry. An empty cwd
+ * ignores it.
+ */
 export function getProjectContext(
   cwd: string | null | undefined,
   platform: NodeJS.Platform = process.platform,
+  knownRepoRoot?: string,
 ): ProjectContext {
-  return getProjectContextWithRoot(cwd, platform).context;
+  return getProjectContextWithRoot(cwd, platform, knownRepoRoot).context;
 }
 
 /** Reuse the resolved Git root when a caller also needs project-relative file paths. */
 export function getProjectContextWithRoot(
   cwd: string | null | undefined,
   platform: NodeJS.Platform = process.platform,
+  knownRepoRoot?: string,
 ): { context: ProjectContext; repoRoot: string | null } {
   if (!cwd || cwd.trim() === '') {
     const fallback = getProjectName(cwd, platform);
@@ -411,7 +421,7 @@ export function getProjectContextWithRoot(
   // anchors worktree detection. #3262 — detectWorktree stats `<dir>/.git`, which
   // only exists at the worktree root, so a session started in a subdirectory
   // must detect from the toplevel to get the parent/worktree compound key.
-  const repoRoot = findGitRepoRoot(expandedCwd);
+  const repoRoot = knownRepoRoot ?? findGitRepoRoot(expandedCwd);
   const pathContext = getPathProjectContext(cwd, expandedCwd, repoRoot);
 
   // #2827 — opt-in: the origin remote's `org/repo` slug names every checkout of
@@ -505,14 +515,16 @@ function withPrimaryKey(
  * The folder-based identity (CLAUDE_MEM_PROJECT_NAME_SOURCE=path), whatever
  * names the checkout now. Worktree and submodule composites only exist in this
  * mode, so worktree adoption works on these keys; every other mode keeps them
- * readable (#2827).
+ * readable (#2827). `knownRepoRoot` is trusted in place of the toplevel probe,
+ * as in getProjectContext.
  */
 export function getPathModeProjectContext(
   cwd: string,
   platform: NodeJS.Platform = process.platform,
+  knownRepoRoot?: string,
 ): ProjectContext {
   const expandedCwd = expandHome(cwd, platform);
-  return getPathProjectContext(cwd, expandedCwd, findGitRepoRoot(expandedCwd));
+  return getPathProjectContext(cwd, expandedCwd, knownRepoRoot ?? findGitRepoRoot(expandedCwd));
 }
 
 /** Path-mode identity: git toplevel (worktrees and submodules composite under their parent), marker root, or cwd. */

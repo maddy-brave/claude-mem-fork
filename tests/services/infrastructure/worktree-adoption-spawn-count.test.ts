@@ -9,7 +9,8 @@
 //   - the adoption result is the one fork.1 produced for the same fixture;
 //   - a live checkout is never mistaken for an orphan (the data-impact risk of
 //     a wrong hint: live rows adopted into the parent and queued for sync);
-//   - the event loop serves requests while the sweep still has probes to run.
+//   - the event loop serves requests while the sweep still has probes to run,
+//     and turns between the probes the sweep controls, one yield at a time.
 //
 // Probes are counted through a `mock.module('child_process')` wrapper around
 // execFileSync, the call project-name.ts makes. spawnGit uses `spawn` and is not
@@ -28,14 +29,38 @@ const realChildProcessSnapshot = { ...realChildProcess };
 const realChromaMcpManagerSnapshot = { ...realChromaMcpManager };
 
 const probes: string[][] = [];
+/** The `cwd` option of each counted call, in the order of `probes`. */
+const probeCwds: string[] = [];
+/** The event loop turn each counted call ran in, in the order of `probes`. */
+const probeTurns: number[] = [];
 /** How long each counted call held the thread, delay included. */
 const probeDurations: number[] = [];
 let probeDelayMs = 0;
+
+/** Turns of the event loop since `startTurnCounter`, one per `setImmediate` pass. */
+let loopTurns = 0;
+let countingTurns = false;
+
+function startTurnCounter(): void {
+  countingTurns = true;
+  const tick = (): void => {
+    if (!countingTurns) return;
+    loopTurns++;
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+}
+
+function stopTurnCounter(): void {
+  countingTurns = false;
+}
 
 mock.module('child_process', () => ({
   ...realChildProcessSnapshot,
   execFileSync: (file: string, args: readonly string[], options?: unknown) => {
     probes.push([file, ...args]);
+    probeCwds.push((options as { cwd?: string } | undefined)?.cwd ?? '');
+    probeTurns.push(loopTurns);
     const started = performance.now();
     if (probeDelayMs > 0) {
       const until = started + probeDelayMs;
@@ -103,6 +128,31 @@ function newRoot(): string {
 
 const revParseProbes = () => probes.filter(call => call[0] === 'git' && call[1] === 'rev-parse');
 
+/** Every `git rev-parse` probe in call order, with its folder and the loop turn it ran in. */
+const revParseRuns = () => probes
+  .map((call, index) => ({ call, cwd: probeCwds[index], turn: probeTurns[index] }))
+  .filter(run => run.call[0] === 'git' && run.call[1] === 'rev-parse');
+
+function resetProbes(): void {
+  probes.length = 0;
+  probeCwds.length = 0;
+  probeTurns.length = 0;
+  probeDurations.length = 0;
+}
+
+/** The probes that ran in the recorded checkouts of the orphan key. */
+const orphanProbes = (fx: Fixture) =>
+  revParseRuns().filter(run => run.cwd.startsWith(path.join(fx.mainRepo, 'orphan-sub-')));
+
+/**
+ * The probes that ran in the worktree folders deleted after creation. Git
+ * prints these paths with forward slashes on Windows, so compare resolved paths.
+ */
+const goneProbes = (fx: Fixture) => {
+  const gone = fx.goneFolders.map(folder => path.resolve(folder).toLowerCase());
+  return revParseRuns().filter(run => gone.includes(path.resolve(run.cwd).toLowerCase()));
+};
+
 function seedObservation(store: SessionStore, memoryId: string, project: string): number {
   return store.importObservation({
     memory_session_id: memoryId,
@@ -161,6 +211,8 @@ interface Fixture {
   dbPath: string;
   /** Observation id per seeded key. */
   observations: Map<string, number>;
+  /** Folders of the merged worktrees that were deleted after creation. */
+  goneFolders: string[];
 }
 
 /**
@@ -168,9 +220,12 @@ interface Fixture {
  * merged, plus `orphanCwds` recorded checkouts under one orphan key. The
  * orphan cwds are existing folders inside the main repository: each one is a
  * probe that must resolve into the repository, so each is counted.
+ * `gone` more merged worktrees have their folder deleted after creation. Git
+ * still lists them as prunable, they hold no `.git` entry, so the sweep cannot
+ * hint them: each is probed twice for the live key set and once as a merged target.
  * `--no-checkout` still writes the linked `.git` file and keeps the fixture fast.
  */
-function buildFixture(merged: number, orphanCwds: number): Fixture {
+function buildFixture(merged: number, orphanCwds: number, gone = 0): Fixture {
   const root = newRoot();
   const mainRepo = path.join(root, PARENT);
   const dataDirectory = path.join(root, 'data');
@@ -186,6 +241,13 @@ function buildFixture(merged: number, orphanCwds: number): Fixture {
     git(mainRepo, 'worktree', 'add', '-q', '--no-checkout', '-b', `merged-${i}`, checkout);
     observations.set(`${PARENT}/merged-${i}`, seedCheckout(store, `merged-${i}`, `${PARENT}/merged-${i}`, checkout));
   }
+  // Create every worktree before deleting any folder, so git has nothing to prune on the way.
+  const goneFolders: string[] = [];
+  for (let i = 0; i < gone; i++) {
+    const checkout = path.join(root, 'wt', `gone-${i}`);
+    git(mainRepo, 'worktree', 'add', '-q', '--no-checkout', '-b', `gone-${i}`, checkout);
+    goneFolders.push(checkout);
+  }
   for (let i = 0; i < orphanCwds; i++) {
     const checkout = path.join(mainRepo, `orphan-sub-${i}`);
     mkdirSync(checkout, { recursive: true });
@@ -197,12 +259,12 @@ function buildFixture(merged: number, orphanCwds: number): Fixture {
     }
   }
   store.close();
-  return { root, mainRepo, dataDirectory, dbPath, observations };
+  for (const folder of goneFolders) rmSync(folder, { recursive: true, force: true });
+  return { root, mainRepo, dataDirectory, dbPath, observations, goneFolders };
 }
 
 async function sweep(fx: Fixture) {
-  probes.length = 0;
-  probeDurations.length = 0;
+  resetProbes();
   const result = await adoptMergedWorktrees({ repoPath: fx.mainRepo, dataDirectory: fx.dataDirectory });
   return { result, syncProbes: revParseProbes().length };
 }
@@ -282,8 +344,8 @@ describe('checkouts the hint must not be trusted for', () => {
     expect(result.scannedWorktrees).toBe(4);
     expect(result.mergedBranches).toContain('merged-gone');
     // Main repository: 2. The missing directory misses the `.git` guard and is
-    // probed for the live key set (2) and as a merged target (1). Never one
-    // probe only (review N3). fork.1 gave 2 + 3 * 4 = 14.
+    // probed for the live key set (2) and as a merged target (1), never one
+    // probe only. fork.1 gave 2 + 3 * 4 = 14.
     expect(syncProbes).toBe(2 + 3);
     // No `.git`, no repository above it: the folder name is the key, as before.
     expect(mergedInto(fx.dbPath, goneObservation)).toBe(PARENT);
@@ -311,13 +373,13 @@ describe('checkouts the hint must not be trusted for', () => {
   }, 120_000);
 });
 
-describe('a wrong hint would adopt live work: live checkouts stay live (M1)', () => {
+describe('a wrong hint would adopt live work: live checkouts stay live', () => {
   // The harm path of a bad hint: a live checkout's key drops out of the live
   // set, the orphan sweep lists it, its recorded cwd resolves into the
   // repository, and its rows are adopted and queued for sync. It needs an
   // UNMERGED live worktree (a merged one is adopted anyway) and an initialised
-  // submodule. Both must keep their rows. Proven red once by hinting a wrong
-  // folder name by hand; see the build record.
+  // submodule. Both must keep their rows. It goes red when `knownCheckoutRoot`
+  // returns a folder with another name than the checkout.
   it('adopts nothing for an unmerged linked worktree and an initialised submodule', async () => {
     const root = newRoot();
     const superproject = path.join(root, 'react');
@@ -348,7 +410,7 @@ describe('a wrong hint would adopt live work: live checkouts stay live (M1)', ()
     const submoduleObservation = seedCheckout(store, 'live-sub', 'react/peerless', submodule);
     store.close();
 
-    probes.length = 0;
+    resetProbes();
     const result = await adoptMergedWorktrees({ repoPath: superproject, dataDirectory });
 
     expect(result.errors).toEqual([]);
@@ -364,7 +426,8 @@ describe('a wrong hint would adopt live work: live checkouts stay live (M1)', ()
 describe('the sweep keeps the event loop turning between probes', () => {
   it('serves a loopback HTTP request promptly while it still has blocking probes to run', async () => {
     const orphanCwds = 10;
-    const fx = buildFixture(12, orphanCwds);
+    const unhinted = 5;
+    const fx = buildFixture(12, orphanCwds, unhinted);
     probeDelayMs = 20;
 
     const server = http.createServer((_request, response) => { response.end('ok'); });
@@ -394,11 +457,13 @@ describe('the sweep keeps the event loop turning between probes', () => {
     })();
 
     try {
-      const { syncProbes } = await sweep(fx);
-      // The orphan result is asserted in the count tests. Under machine load it
-      // is not a stable premise here, so this test only needs real probes to bound.
-      // The delay was applied to real probes, so the yield had something to bound.
-      expect(syncProbes).toBeGreaterThanOrEqual(1);
+      await sweep(fx);
+      // Premise: the probes the bound is about really ran, so the test cannot
+      // pass on an idle loop. A probe that timed out would stop the orphan check
+      // after its first folder, and this fails on that. Each unhinted checkout is
+      // probed twice for the live key set and once as a merged target.
+      expect(orphanProbes(fx).length).toBeGreaterThanOrEqual(3);
+      expect(goneProbes(fx).length).toBe(unhinted * 3);
     } finally {
       sweeping = false;
       await client;
@@ -411,9 +476,44 @@ describe('the sweep keeps the event loop turning between probes', () => {
     expect(requests).toBeGreaterThan(0);
     // A real git spawn takes 100 ms or more here, so the bound is relative to the
     // longest probe the sweep made. The main repository takes two probes in a
-    // row, so two probes plus scheduling noise is the most the loop may be held.
-    // fork.1 held it for every worktree probe at once, about 36 probes.
-    expect(slowest).toBeLessThan(longestProbe * 2 + 100);
-    expect(slowestTickGap).toBeLessThan(longestProbe * 2 + 100);
+    // row, so two probes, one more for scheduling noise and a fixed margin is the
+    // most the loop may be held. fork.1 held it for every probe at once, so the
+    // bound still fails by a wide margin without the yields.
+    expect(slowest).toBeLessThan(longestProbe * 3 + 100);
+    expect(slowestTickGap).toBeLessThan(longestProbe * 3 + 100);
+  }, 120_000);
+});
+
+describe('the sweep turns the event loop between its blocking probes', () => {
+  // The latency bound above cannot see one missing yield: two probes in a row
+  // already fit under it. This test records the loop turn of every probe, so
+  // each yield is checked on its own. Two probes in one turn mean no yield ran
+  // between them. The two probes for the main repository are the one pair the
+  // sweep still runs back to back.
+  it('runs no two probes in one loop turn except the two for the main repository', async () => {
+    const orphanCwds = 3;
+    const unhinted = 3;
+    const fx = buildFixture(3, orphanCwds, unhinted);
+
+    startTurnCounter();
+    try {
+      await sweep(fx);
+    } finally {
+      stopTurnCounter();
+    }
+
+    // Premise: the folders that the yields separate were really probed. The
+    // orphan check, the live key set and the merged targets each have probes.
+    expect(orphanProbes(fx).length).toBe(orphanCwds);
+    expect(goneProbes(fx).length).toBe(unhinted * 3);
+
+    const runs = revParseRuns();
+    const sameTurn: string[] = [];
+    for (let i = 1; i < runs.length; i++) {
+      if (runs[i].turn === runs[i - 1].turn) {
+        sameTurn.push(`${path.basename(runs[i - 1].cwd)} then ${path.basename(runs[i].cwd)}`);
+      }
+    }
+    expect(sameTurn).toEqual([`${PARENT} then ${PARENT}`]);
   }, 120_000);
 });

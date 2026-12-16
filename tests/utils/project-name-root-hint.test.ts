@@ -192,8 +192,11 @@ describe('spawn behaviour', () => {
 
   it('returns the hint as repoRoot from getProjectContextWithRoot', () => {
     const hint = toForwardSlashes(linked);
-    expect(getProjectContextWithRoot(linked, undefined, hint).repoRoot).toBe(hint);
-    expect(getProjectContextWithRoot(linked, undefined, hint).context).toEqual(getProjectContext(linked));
+    const hinted = getProjectContextWithRoot(linked, undefined, hint);
+    // The probe would return the same string as the hint, so count the spawns.
+    expect(revParseCalls().length).toBe(0);
+    expect(hinted.repoRoot).toBe(hint);
+    expect(hinted.context).toEqual(getProjectContext(linked));
   });
 
   it('ignores the hint for an empty or missing cwd', () => {

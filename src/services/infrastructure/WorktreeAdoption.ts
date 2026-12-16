@@ -24,8 +24,12 @@ function yieldToEventLoop(): Promise<void> {
  * The root to pass to the project-name functions in place of a
  * `git rev-parse --show-toplevel` spawn, which blocks the worker's one thread
  * until git exits (fork.2). A checkout that holds its own `.git` entry names
- * itself as its toplevel; a stale `.git` file makes git fail and the probe falls
- * back to that same folder. Anything else keeps the probe: a missing directory,
+ * itself as its toplevel. A stale `.git` file makes git fail and the probe falls
+ * back to that same folder, except under a `.claude-mem-project` marker root,
+ * where the probe keys on the marker root and the hint on the folder. A `.git`
+ * that is a broken directory, not a gitfile, makes git walk up to an enclosing
+ * repository. Listed worktrees and initialised submodules carry gitfiles, so
+ * neither layout is expected here. Anything else keeps the probe: a missing directory,
  * an empty submodule tree (git run there returns the superproject) and a folder
  * with no `.git` that sits inside another repository (git run there returns that
  * repository, so a hint would key it on its own name).

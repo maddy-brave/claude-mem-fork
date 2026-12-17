@@ -129,7 +129,7 @@ failure because of the `-fork.N` suffix. KEEP literals checked in the bundles: `
 
 ## Branch + tag layout
 
-- `stable-v17.4.1` is the **current canonical branch** (2026-12-16). Base: upstream **v17.4.1** (`b7bdad16b`), fresh from the tag, fork source patches replayed. The version bump and rebuilt bundles shipped as `17.4.1-fork.1`, and `17.4.1-fork.2` follows on the same branch. Rollback tag `rollback/2026-12-16-pre-v17.4.1-rebase` at `607b99542aae`, local only.
+- `stable-v17.4.1` is the **current canonical branch** (2026-12-16). Base: upstream **v17.4.1** (`b7bdad16b`), fresh from the tag, fork source patches replayed. The version bump and rebuilt bundles shipped as `17.4.1-fork.1`, and `17.4.1-fork.2` and `17.4.1-fork.3` follow on the same branch. Rollback tag `rollback/2026-12-16-pre-v17.4.1-rebase` at `607b99542aae`, local only.
 - `stable-v15.7.0` — prior canonical branch (2026-11-01), now the rollback record. Base: upstream **v15.7.0**, fresh from the tag. Released as `15.7.0-fork.1`, head `607b99542aae` at `15.7.0-fork.4`.
 - `stable-v13.28.0` — prior canonical branch, rollback record (2026-10-03). Base: upstream **v13.28.0**,
   merged on top of the `stable-v13.17.0` line at `d894c7b7`. Released as `13.28.0-fork.1`.

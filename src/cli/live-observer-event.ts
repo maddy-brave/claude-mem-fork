@@ -32,9 +32,22 @@ export function parseHandoffTimeoutMs(raw: string | undefined): number {
 
 export function sendLiveObserverEvent(entry: HookSpoolEntry): string {
   const receipt = remoteHookSpoolReceipt(entry);
-  const handoff = deliver(entry).catch(() => {
-    // An ambiguous handoff is never resent: the worker may already have it.
-    logger.warn('HOOK', 'Live observer handoff unavailable; skipped event', { kind: entry.kind });
+  const handoff = deliver(entry).catch((error: unknown) => {
+    // An ambiguous handoff is never resent: the worker may already have it. The warning names the
+    // keys the worker ENQUEUED line also carries (toolUseId, enqueuedAt, contentSessionId), so a
+    // log join can tell a skipped event the worker stored from one it never saw. Ids and the reason
+    // only: no tool name, input, response or cwd. The reason is one of the thrown messages (refused,
+    // "Request timed out after Nms", "Live observer handoff returned <status>"), none holds a body.
+    // The logger escapes line breaks. Never use the context keys sessionId or correlationId: the
+    // logger turns them into a line prefix.
+    const toolUseId = (entry.payload as { toolUseId?: unknown }).toolUseId;
+    logger.warn('HOOK', 'Live observer handoff unavailable; skipped event', {
+      kind: entry.kind,
+      contentSessionId: entry.payload.contentSessionId,
+      ...(toolUseId === undefined || toolUseId === null || toolUseId === '' ? {} : { toolUseId }),
+      enqueuedAt: entry.enqueuedAtEpochMs,
+      reason: error instanceof Error ? error.message : String(error),
+    });
   });
   handoffs.add(handoff);
   void handoff.finally(() => handoffs.delete(handoff));

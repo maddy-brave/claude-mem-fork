@@ -631,7 +631,7 @@ export class SessionManager {
         sessionId: sessionDbId
       });
     } else {
-      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=observation | tool=${toolSummary} | depth=${queueDepth}`, {
+      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=observation | tool=${toolSummary} | depth=${queueDepth} | toolUseId=${data.toolUseId ?? 'null'} | enqueuedAt=${enqueuedAtEpochMs ?? 'null'} | contentSessionId=${session.contentSessionId}`, {
         sessionId: sessionDbId
       });
     }
@@ -668,7 +668,7 @@ export class SessionManager {
         sessionId: sessionDbId
       });
     } else {
-      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=summarize | depth=${queueDepth}`, {
+      logger.info('QUEUE', `ENQUEUED | sessionDbId=${sessionDbId} | messageId=${messageId} | type=summarize | depth=${queueDepth} | enqueuedAt=${enqueuedAtEpochMs ?? 'null'} | contentSessionId=${session.contentSessionId}`, {
         sessionId: sessionDbId
       });
     }

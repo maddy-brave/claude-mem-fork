@@ -874,6 +874,24 @@ export class SessionRoutes extends BaseRouteHandler {
     cwd: z.string().optional(),
   }).passthrough();
 
+  /**
+   * One DEBUG line for an event the worker answered without queueing it. The hook never reads the
+   * answer body, so without this line a decline looks the same as an event that never arrived. Ids
+   * and the reason only, never tool text. The keys match the hook warning and the ENQUEUED line.
+   */
+  private static logNotQueued(
+    what: string,
+    ids: { contentSessionId: unknown; toolUseId?: string; enqueuedAt?: number },
+    reason: string,
+  ): void {
+    logger.debug('INGEST', what, {
+      contentSessionId: ids.contentSessionId,
+      ...(ids.toolUseId ? { toolUseId: ids.toolUseId } : {}),
+      ...(ids.enqueuedAt !== undefined ? { enqueuedAt: ids.enqueuedAt } : {}),
+      reason,
+    });
+  }
+
   private handleObservationsByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const {
       contentSessionId,
@@ -914,6 +932,14 @@ export class SessionRoutes extends BaseRouteHandler {
       orSessionId: typeof or_session_id === 'string' ? or_session_id : (typeof orSessionId === 'string' ? orSessionId : undefined),
     });
 
+    if (!result.ok || ('status' in result && result.status === 'skipped')) {
+      SessionRoutes.logNotQueued('Observation not queued', {
+        contentSessionId,
+        toolUseId: typeof tool_use_id === 'string' ? tool_use_id : (typeof toolUseId === 'string' ? toolUseId : undefined),
+        enqueuedAt: typeof req.body.enqueuedAtEpochMs === 'number' ? req.body.enqueuedAtEpochMs : undefined,
+      }, result.reason);
+    }
+
     if (!result.ok) {
       res.status(result.status ?? 500).json({ stored: false, reason: result.reason });
       return;
@@ -940,6 +966,13 @@ export class SessionRoutes extends BaseRouteHandler {
       observerClaudeConfigDir: SessionRoutes.observerClaudeConfigDirFromBody(req.body),
       cwd,
     }, this.ingestDeps());
+
+    if (outcome.status === 'unknown_session' || outcome.status === 'skipped') {
+      SessionRoutes.logNotQueued('Summary not queued', {
+        contentSessionId,
+        enqueuedAt: typeof req.body.enqueuedAtEpochMs === 'number' ? req.body.enqueuedAtEpochMs : undefined,
+      }, outcome.status === 'skipped' ? outcome.reason : 'unknown_session');
+    }
 
     if (outcome.status === 'unknown_session') {
       res.json({ status: 'skipped', reason: 'unknown_session' });

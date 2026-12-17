@@ -66,12 +66,88 @@ describe('live observation handoff', () => {
     expect(Object.keys(summary)).not.toContain('lastAssistantMessage');
   });
 
-  it('logs skipped handoffs at WARN level', async () => {
+  it('logs skipped handoffs at WARN level with the ids and the reason', async () => {
+    spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    const before = Date.now();
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read', toolUseId: 'toolu_1' });
+    await settleHookSpoolNudges();
+    const after = Date.now();
+    expect(warn).toHaveBeenCalledTimes(1);
+    const [component, message, context] = warn.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(component).toBe('HOOK');
+    expect(message).toBe('Live observer handoff unavailable; skipped event');
+    expect(context).toEqual({
+      kind: 'observation', contentSessionId: 's', toolUseId: 'toolu_1', enqueuedAt: context.enqueuedAt, reason: 'ECONNREFUSED',
+    });
+    // The join keys the worker ENQUEUED line also carries, in the documented order.
+    expect(Object.keys(context)).toEqual(['kind', 'contentSessionId', 'toolUseId', 'enqueuedAt', 'reason']);
+    expect(context.enqueuedAt).toBeGreaterThanOrEqual(before);
+    expect(context.enqueuedAt).toBeLessThanOrEqual(after);
+  });
+
+  it('leaves the toolUseId key out when the event has none', async () => {
     spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
     const warn = spyOn(logger, 'warn').mockImplementation(() => {});
     spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
     await settleHookSpoolNudges();
-    expect(warn).toHaveBeenCalledWith('HOOK', 'Live observer handoff unavailable; skipped event', { kind: 'observation' });
+    const context = warn.mock.calls[0][2] as Record<string, unknown>;
+    expect(Object.keys(context)).toEqual(['kind', 'contentSessionId', 'enqueuedAt', 'reason']);
+    expect(context.kind).toBe('observation');
+    expect(context.contentSessionId).toBe('s');
+    expect(typeof context.enqueuedAt).toBe('number');
+  });
+
+  it('carries the content session id and enqueue time for a skipped summarize event', async () => {
+    spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    spoolHookEvent('summarize', { contentSessionId: 'sum-session', platformSource: 'claude', lastAssistantMessage: 'private words' });
+    await settleHookSpoolNudges();
+    const context = warn.mock.calls[0][2] as Record<string, unknown>;
+    expect(Object.keys(context)).toEqual(['kind', 'contentSessionId', 'enqueuedAt', 'reason']);
+    expect(context.kind).toBe('summarize');
+    expect(context.contentSessionId).toBe('sum-session');
+    expect(typeof context.enqueuedAt).toBe('number');
+    expect(JSON.stringify(context)).not.toContain('private words');
+  });
+
+  it('gives the thrown message of a timeout as the reason', async () => {
+    spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('Request timed out after 250ms'));
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read', toolUseId: 'toolu_2' });
+    await settleHookSpoolNudges();
+    expect((warn.mock.calls[0][2] as Record<string, unknown>).reason).toBe('Request timed out after 250ms');
+  });
+
+  it('gives the status message of a non 2xx answer as the reason, never the answer body', async () => {
+    spyOn(worker, 'workerHttpRequest').mockImplementation(async () => new Response('worker-body-text', { status: 503 }));
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read', toolUseId: 'toolu_3' });
+    await settleHookSpoolNudges();
+    const context = warn.mock.calls[0][2] as Record<string, unknown>;
+    expect(context.reason).toBe('Live observer handoff returned 503');
+    expect(JSON.stringify(context)).not.toContain('worker-body-text');
+  });
+
+  it('renders a rejection that is not an Error as text', async () => {
+    spyOn(worker, 'workerHttpRequest').mockRejectedValue('plain refusal');
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Read' });
+    await settleHookSpoolNudges();
+    expect((warn.mock.calls[0][2] as Record<string, unknown>).reason).toBe('plain refusal');
+  });
+
+  it('keeps tool text, cwd and the prefix keys out of the warning context', async () => {
+    spyOn(worker, 'workerHttpRequest').mockRejectedValue(new Error('ECONNREFUSED'));
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    spoolHookEvent('observation', { contentSessionId: 's', platformSource: 'claude', toolName: 'Bash', toolUseId: 'toolu_4',
+      toolInput: { command: 'tool-input-canary' }, toolResponse: 'tool-response-canary', cwd: 'D:/cwd-canary' });
+    await settleHookSpoolNudges();
+    const context = warn.mock.calls[0][2] as Record<string, unknown>;
+    const text = JSON.stringify(warn.mock.calls[0]);
+    for (const canary of ['Bash', 'tool-input-canary', 'tool-response-canary', 'cwd-canary']) expect(text).not.toContain(canary);
+    expect(Object.keys(context)).not.toContain('sessionId');
+    expect(Object.keys(context)).not.toContain('correlationId');
   });
 
   it('uses configured CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS for handoff deadline', async () => {

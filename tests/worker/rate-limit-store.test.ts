@@ -1439,4 +1439,111 @@ describe('P18 credential tag and abort reset time', () => {
     expect(decision.abort).toBe(true);
     expect(decision.window).toBe('seven_day');
   });
+
+  // S1: the sibling carry-forward in set() follows the same credential rule as
+  // the guard, so one pool token's reset or rejection never lands on an entry
+  // tagged with another token.
+  describe('sibling carry-forward and the credential tag', () => {
+    // set() stamps real time, so every reset must be ahead of Date.now().
+    const reset = () => Date.now() + 10 * 60_000;
+
+    it('does not carry another credential\'s reset into a utilization-only sibling', () => {
+      const store = freshStore();
+      const resetsAt = reset();
+      store.set({ rateLimitType: 'five_hour', status: 'allowed_warning', utilization: 0.9, resetsAt, credential: 'pool:aaa' });
+      store.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:bbb',
+        unifiedWindows: { five_hour: { utilization: 0.96 } },
+      });
+      const sibling = store.get('five_hour') as Record<string, unknown>;
+      expect(sibling.credential).toBe('pool:bbb');
+      expect(sibling.resetsAt).toBeUndefined();
+    });
+
+    it('does not carry another credential\'s rejection into a reset-only sibling', () => {
+      const store = freshStore();
+      const resetsAt = reset();
+      store.set({ rateLimitType: 'five_hour', status: 'rejected', resetsAt, credential: 'pool:aaa' });
+      store.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:bbb',
+        unifiedWindows: { five_hour: { resetsAt } },
+      });
+      const sibling = store.get('five_hour') as Record<string, unknown>;
+      expect(sibling.credential).toBe('pool:bbb');
+      expect(sibling.status).toBeUndefined();
+    });
+
+    it('carries the reset and the rejection within one credential', () => {
+      const store = freshStore();
+      const resetsAt = reset();
+      store.set({ rateLimitType: 'five_hour', status: 'allowed_warning', utilization: 0.9, resetsAt, credential: 'pool:aaa' });
+      store.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:aaa',
+        unifiedWindows: { five_hour: { utilization: 0.96 } },
+      });
+      expect(store.get('five_hour')?.resetsAt).toBe(resetsAt);
+
+      const rejected = freshStore();
+      rejected.set({ rateLimitType: 'five_hour', status: 'rejected', resetsAt, credential: 'pool:aaa' });
+      rejected.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:aaa',
+        unifiedWindows: { five_hour: { resetsAt } },
+      });
+      expect(rejected.get('five_hour')?.status).toBe('rejected');
+    });
+
+    it('carries when the cached entry has no credential tag', () => {
+      const store = freshStore();
+      const resetsAt = reset();
+      store.set({ rateLimitType: 'five_hour', status: 'rejected', utilization: 0.9, resetsAt });
+      store.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:bbb',
+        unifiedWindows: { five_hour: { resetsAt } },
+      });
+      expect(store.get('five_hour')?.resetsAt).toBe(resetsAt);
+      expect(store.get('five_hour')?.status).toBe('rejected');
+
+      const reading = freshStore();
+      reading.set({ rateLimitType: 'five_hour', status: 'allowed_warning', utilization: 0.9, resetsAt });
+      reading.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        credential: 'pool:bbb',
+        unifiedWindows: { five_hour: { utilization: 0.96 } },
+      });
+      expect(reading.get('five_hour')?.resetsAt).toBe(resetsAt);
+    });
+
+    it('carries when the new event has no credential tag', () => {
+      const store = freshStore();
+      const resetsAt = reset();
+      store.set({ rateLimitType: 'five_hour', status: 'rejected', utilization: 0.9, resetsAt, credential: 'pool:aaa' });
+      store.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        unifiedWindows: { five_hour: { resetsAt } },
+      });
+      expect(store.get('five_hour')?.resetsAt).toBe(resetsAt);
+      expect(store.get('five_hour')?.status).toBe('rejected');
+
+      const reading = freshStore();
+      reading.set({ rateLimitType: 'five_hour', status: 'allowed_warning', utilization: 0.9, resetsAt, credential: 'pool:aaa' });
+      reading.set({
+        rateLimitType: 'seven_day',
+        status: 'allowed',
+        unifiedWindows: { five_hour: { utilization: 0.96 } },
+      });
+      expect(reading.get('five_hour')?.resetsAt).toBe(resetsAt);
+    });
+  });
 });

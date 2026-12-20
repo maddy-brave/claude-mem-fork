@@ -1227,9 +1227,10 @@ describe('P18: the spawn reports which credential it picked, and the description
   });
 
   it('onTokenSelected is called before the near-expiry break', async () => {
-    const { selections } = await spawnReporting({
+    const { env, selections } = await spawnReporting({
       kind: 'present', token: 'fake-p18-near-expiry', source: 'keychain', expiresAt: Date.now() + 1_000,
     });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(selections).toHaveLength(1);
     expect((selections[0] as { origin: string }).origin).toBe('keychain');
   });

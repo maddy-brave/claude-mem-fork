@@ -1332,6 +1332,7 @@ describe('ResponseProcessor', () => {
       process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = join(ownedHealthDirectory, 'no-pool-file');
       clearKeychainCooldown();
       oauthTokenPool.resetForTests();
+      spawned = undefined;
       keychainExec = mock(() => Promise.resolve({
         stdout: JSON.stringify({ claudeAiOauth: { accessToken: KEYCHAIN_TOKEN, expiresAt: Date.now() + 60 * 60 * 1000 } }),
         stderr: '',

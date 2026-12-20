@@ -249,6 +249,57 @@ describe('P18 labels and reset cooldown', () => {
     }
   });
 
+  // S2: hostile line shapes for the label parser. Each case loads one line,
+  // checks the parsed token and label, then cools the token and checks that no
+  // token text reached the status snapshot or any log call.
+  describe('hostile label lines', () => {
+    const label40 = 'a'.repeat(40);
+    const label41 = 'a'.repeat(41);
+    const cases: Array<{
+      name: string;
+      line: string;
+      token: string;
+      label: string | undefined;
+      forbidden: string[];
+    }> = [
+      { name: 'a CRLF line ending', line: 'lab: fake-p18-crlf\r', token: 'fake-p18-crlf', label: 'lab', forbidden: ['fake-p18-crlf'] },
+      { name: 'an empty label', line: ':fake-p18-lead', token: ':fake-p18-lead', label: undefined, forbidden: ['fake-p18-lead'] },
+      { name: 'a label of exactly 40 characters', line: `${label40}:fake-p18-l40`, token: 'fake-p18-l40', label: label40, forbidden: ['fake-p18-l40'] },
+      { name: 'a label of 41 characters', line: `${label41}:fake-p18-l41`, token: 'fake-p18-l41', label: undefined, forbidden: ['fake-p18-l41', label41] },
+      { name: 'a prefix with whitespace', line: 'a b:fake-p18-ws', token: 'a b:fake-p18-ws', label: undefined, forbidden: ['fake-p18-ws', 'a b'] },
+      { name: 'a remainder that holds a colon', line: 'lab: fake-p18-a:fake-p18-b', token: 'fake-p18-a:fake-p18-b', label: 'lab', forbidden: ['fake-p18-a', 'fake-p18-b'] },
+      { name: 'a label that starts with sk-', line: 'sk-ant-oat-fake:fake-p18-sk', token: 'fake-p18-sk', label: undefined, forbidden: ['fake-p18-sk', 'sk-ant-oat-fake'] },
+    ];
+
+    for (const [index, c] of cases.entries()) {
+      it(`parses ${c.name} and keeps token text out of labels and logs`, () => {
+        const spies = (['debug', 'info', 'warn', 'error'] as const).map(level =>
+          spyOn(logger, level).mockImplementation(() => {}),
+        );
+        try {
+          const entries = writeAndLoad(`p18-hostile-${index}.tokens`, [c.line]);
+          expect(entries).toHaveLength(1);
+          expect(entries[0].token).toBe(c.token);
+          expect(entries[0].token).not.toContain('\r');
+          expect(entries[0].label).toBe(c.label);
+          expect(oauthTokenPool.labelOf(entries[0].id)).toBe(c.label);
+          oauthTokenPool.markCooldown(entries[0].id, 'rate_limit');
+
+          const snapshot = JSON.stringify(oauthTokenPool.statusSnapshot());
+          const logged = JSON.stringify(spies.map(spy => spy.mock.calls));
+          if (c.label !== undefined) expect(snapshot).toContain(c.label);
+          expect(logged).toContain('Token pool loaded');
+          for (const text of c.forbidden) {
+            expect(snapshot).not.toContain(text);
+            expect(logged).not.toContain(text);
+          }
+        } finally {
+          for (const spy of spies) spy.mockRestore();
+        }
+      });
+    }
+  });
+
   it('quotaCooldownFromReset returns time to reset plus margin', () => {
     const now = 1_800_000_000_000;
     expect(quotaCooldownFromReset(now + 3_600_000, now)).toBe(3_600_000 + 60_000);

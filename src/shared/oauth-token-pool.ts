@@ -15,6 +15,11 @@
  *   - blank lines and lines beginning with '#' are skipped
  *   - optional label prefix: "label: <token>" — everything up to the first ':'
  *     is stripped; the label MUST NOT contain whitespace if present
+ *   - FORK P18: the prefix is kept as an account label only when it passes
+ *     SAFE_LABEL (a letter first, then letters, digits, '.', '_' or '-', at most
+ *     40 characters, not starting with 'sk-'). Any other prefix is dropped as
+ *     before and never becomes a label, so a token that holds a ':' cannot leak
+ *     a piece of itself into logs or /api/health.
  *   - de-duplicates identical token values preserving first-seen order
  *
  * Raw token values are NEVER logged. Logs reference poolId only.
@@ -29,6 +34,7 @@ import { logger } from '../utils/logger.js';
 export interface PoolEntry {
   id: string;     // stable non-reversible hash of the token value
   token: string;  // raw token, never logged
+  label?: string; // FORK P18: account label from the file, only when it passes SAFE_LABEL
 }
 
 /** Cooldown kinds that drive rotation. */
@@ -48,6 +54,75 @@ export const DEFAULT_COOLDOWN_MS: Record<CooldownKind, number> = {
  * instead of the 6 h auth_invalid default. Pool tokens keep the default.
  */
 export const KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS = 15 * 60_000;
+
+/** FORK P18: where the credential behind one Claude spawn came from. */
+export type TokenOrigin = 'pool' | 'credentials-file' | 'keychain' | 'env-fallback' | 'claude-mem-env';
+
+/**
+ * FORK P18: the credential one spawn picked, captured at that spawn so cooling
+ * and logging do not depend on the module-level last selection that every
+ * concurrent spawn overwrites. Carries ids and labels only, never a token.
+ */
+export interface SessionTokenSelection {
+  origin: TokenOrigin;
+  /** Pool origin only: the 12 hex id from deriveId. */
+  poolId?: string;
+  /** Pool file label, or config-dir basename or 'default' for a stored login. Never a token. */
+  label?: string;
+}
+
+/** FORK P18: a quota cooldown ends this long after the window reset, so the window has flipped. */
+export const QUOTA_RESET_MARGIN_MS = 60_000;
+/** FORK P18: the longest real window (seven days) plus one hour. A reset beyond it is untrusted. */
+export const MAX_QUOTA_COOLDOWN_MS = 7 * 24 * 60 * 60_000 + 60 * 60_000;
+
+/**
+ * FORK P18: how long to cool a quota-exhausted token so it returns after the
+ * window `resetsAtMs` (epoch ms) plus the margin. Undefined when the reset is
+ * missing, not finite, not ahead of `now`, or beyond the cap; the caller then
+ * uses the default cooldown for the kind.
+ */
+export function quotaCooldownFromReset(
+  resetsAtMs: number | undefined,
+  now: number = Date.now(),
+  window?: string,
+): number | undefined {
+  if (typeof resetsAtMs !== 'number' || !Number.isFinite(resetsAtMs)) return undefined;
+  if (resetsAtMs <= now) return undefined;
+  const ms = resetsAtMs - now + QUOTA_RESET_MARGIN_MS;
+  if (ms > MAX_QUOTA_COOLDOWN_MS) {
+    logger.warn('OAUTH', 'Quota reset beyond cap, using default cooldown', {
+      window: window ?? 'unknown',
+      resetsAt: resetsAtMs,
+      capMs: MAX_QUOTA_COOLDOWN_MS,
+    });
+    return undefined;
+  }
+  return ms;
+}
+
+/** FORK P18: a stable, token-free tag for a selection: pool:<id12>, credentials-file, keychain, env-fallback or claude-mem-env. */
+export function credentialTag(selection: SessionTokenSelection | null | undefined): string | undefined {
+  if (!selection) return undefined;
+  if (selection.origin === 'pool') return selection.poolId ? `pool:${selection.poolId}` : 'pool';
+  return selection.origin;
+}
+
+/** FORK P18: the two flat fields a rate-limit entry and a log context carry for a selection. */
+export function credentialFields(
+  selection: SessionTokenSelection | null | undefined,
+): { credential?: string; credentialLabel?: string } {
+  const credential = credentialTag(selection);
+  if (!selection || credential === undefined) return {};
+  return { credential, ...(selection.label ? { credentialLabel: selection.label } : {}) };
+}
+
+/** FORK P18: a file label is shown in logs and on /api/health, so it must look like a plain name. */
+const SAFE_LABEL = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
+
+function isSafeLabel(candidate: string): boolean {
+  return SAFE_LABEL.test(candidate) && !candidate.startsWith('sk-');
+}
 
 /** Derive a short, stable, non-reversible id from the raw token value. */
 function deriveId(token: string): string {
@@ -73,12 +148,16 @@ function parseTokenFile(filePath: string): PoolEntry[] {
     // Optional "label: <token>" prefix. A label has no whitespace and is
     // followed by ':'. A bare token (no ':') is used verbatim.
     let tokenValue: string;
+    let label: string | undefined;
     const colonIdx = trimmed.indexOf(':');
     if (colonIdx > 0) {
       const beforeColon = trimmed.slice(0, colonIdx);
       // Label must be non-empty and whitespace-free
       if (beforeColon.length > 0 && !/\s/.test(beforeColon)) {
         tokenValue = trimmed.slice(colonIdx + 1).trim();
+        // FORK P18: the token value is unchanged, so pool ids stay stable. Only a
+        // prefix that passes the safe-label rule is kept, and only as a label.
+        if (isSafeLabel(beforeColon)) label = beforeColon;
       } else {
         // Token itself contains a ':' (e.g. sk-ant-oat...:...) — use as-is
         tokenValue = trimmed;
@@ -91,7 +170,7 @@ function parseTokenFile(filePath: string): PoolEntry[] {
 
     if (!seen.has(tokenValue)) {
       seen.add(tokenValue);
-      entries.push({ id: deriveId(tokenValue), token: tokenValue });
+      entries.push({ id: deriveId(tokenValue), token: tokenValue, ...(label !== undefined ? { label } : {}) });
     }
   }
 
@@ -122,6 +201,7 @@ class OAuthTokenPool {
     if (this._entries.length > 0) {
       logger.info('OAUTH', `Token pool loaded: ${this._entries.length} token(s)`, {
         ids: this._entries.map(e => e.id),
+        labels: this._entries.map(e => e.label ?? null),
       });
     }
     return this._entries;
@@ -140,6 +220,12 @@ class OAuthTokenPool {
   /** The id of the most-recently selected token. */
   get lastSelectedId(): string | undefined {
     return this._lastSelectedId;
+  }
+
+  /** FORK P18: the safe account label of a pool token, or undefined when it has none. */
+  labelOf(id: string): string | undefined {
+    this.ensureLoaded();
+    return this._entries.find(e => e.id === id)?.label;
   }
 
   /**
@@ -181,7 +267,8 @@ class OAuthTokenPool {
     const duration = retryAfterMs ?? DEFAULT_COOLDOWN_MS[kind];
     const until = Date.now() + duration;
     this._cooldowns.set(id, until);
-    logger.info('OAUTH', `Pool token cooled: id=${id} kind=${kind} cooldownUntil=${new Date(until).toISOString()}`);
+    const label = this._entries.find(e => e.id === id)?.label;
+    logger.info('OAUTH', `Pool token cooled: id=${id} kind=${kind} cooldownUntil=${new Date(until).toISOString()}${label ? ` label=${label}` : ''}`);
   }
 
   /**
@@ -236,11 +323,12 @@ class OAuthTokenPool {
   }
 
   /** Expose entries (without raw tokens) for diagnostics. */
-  statusSnapshot(): Array<{ id: string; cooldownUntil: number | undefined }> {
+  statusSnapshot(): Array<{ id: string; cooldownUntil: number | undefined; label?: string }> {
     this.ensureLoaded();
     return this._entries.map(e => ({
       id: e.id,
       cooldownUntil: this._cooldowns.get(e.id),
+      ...(e.label !== undefined ? { label: e.label } : {}),
     }));
   }
 }

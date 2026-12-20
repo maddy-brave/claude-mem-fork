@@ -105,6 +105,15 @@ export interface RateLimitEntry extends RateLimitInfo {
    * another after CLAUDE_MEM_CLAUDE_CONFIG_DIR changes. Absent = unscoped.
    */
   profile?: string;
+  /**
+   * FORK P18, not part of the SDK payload: which credential produced the
+   * snapshot, as pool:<id12>, credentials-file, keychain, env-fallback or
+   * claude-mem-env. Never a token. `profile` names a config dir, which cannot
+   * tell two pool tokens apart. Absent = untagged.
+   */
+  credential?: string;
+  /** FORK P18: account label of that credential: the pool file label, or the config-dir basename or 'default' for a stored login. */
+  credentialLabel?: string;
 }
 
 /** A stored entry as the health surface shows it. */
@@ -169,6 +178,9 @@ export class RateLimitStore {
         ...(repeatsRejectedReset ? { status: 'rejected' as const } : {}),
         // Siblings describe the same account as the event that carried them.
         ...(info.profile !== undefined ? { profile: info.profile } : {}),
+        // FORK P18: and under the same credential.
+        ...(info.credential !== undefined ? { credential: info.credential } : {}),
+        ...(info.credentialLabel !== undefined ? { credentialLabel: info.credentialLabel } : {}),
         observedAt,
       });
       this.writeOrder.set(window, writeSeq);
@@ -477,6 +489,13 @@ export interface QuotaGuardOptions {
   requestServed?: boolean;
   /** Only the current SDK event can confirm that this request may spend extra usage. */
   currentEvent?: RateLimitInfo;
+  /**
+   * FORK P18 (G1): the credential tag of the caller (credentialTag of its
+   * session selection). A snapshot tagged with a different credential is
+   * ignored, as one tagged with a different profile is. When either side is
+   * untagged the snapshot applies.
+   */
+  credential?: string;
 }
 
 function permitsExtraUsage(event: RateLimitInfo | undefined): boolean {
@@ -559,7 +578,7 @@ export function shouldAbortForQuota(
   // repeated stale rejection does not look new to set() telemetry.
   const liveEntry = (window: RateLimitWindow): RateLimitEntry | undefined => {
     const entry = store.get(window);
-    if (!entry || isOtherProfile(entry, profile)) return undefined;
+    if (!entry || isOtherProfile(entry, profile) || isOtherCredential(entry, options.credential)) return undefined;
     const resetsAtMs = normalizeResetTimeMs(entry.resetsAt);
     return resetsAtMs !== undefined && resetsAtMs <= now ? undefined : entry;
   };
@@ -720,6 +739,24 @@ export function explainQuotaAbort(
 
 function isOtherProfile(entry: RateLimitEntry, profile: string | undefined): boolean {
   return profile !== undefined && entry.profile !== undefined && entry.profile !== profile;
+}
+
+/** FORK P18 (G1): true when the entry and the caller both carry a credential tag and the tags differ. */
+function isOtherCredential(entry: RateLimitEntry, credential: string | undefined): boolean {
+  return credential !== undefined && entry.credential !== undefined && entry.credential !== credential;
+}
+
+/**
+ * FORK P18: the reset time, in epoch ms, of the window behind a quota abort, so
+ * the aborting token can be cooled until then. Undefined when the decision is
+ * not an abort, or the reason carries no reset (an observer_text abort has no
+ * pause at all).
+ */
+export function quotaAbortResetsAt(decision: QuotaDecision): number | undefined {
+  if (!decision.abort) return undefined;
+  const reason = decision.pause?.reason;
+  if (!reason || !('resetsAt' in reason)) return undefined;
+  return typeof reason.resetsAt === 'number' ? reason.resetsAt : undefined;
 }
 
 /**

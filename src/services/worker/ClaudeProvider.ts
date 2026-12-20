@@ -12,8 +12,8 @@ import {
   resolveSessionConfigDirProfileKey,
 } from '../../shared/EnvManager.js';
 import { sessionObserverConfigDir } from '../../shared/observer-account.js';
-import { writeStaleMarker, markKeychainCooldown, getLastTokenSelection } from '../../shared/oauth-token.js';
-import { oauthTokenPool, type CooldownKind } from '../../shared/oauth-token-pool.js';
+import { writeStaleMarker, markKeychainCooldown } from '../../shared/oauth-token.js';
+import { oauthTokenPool, credentialFields, credentialTag, type CooldownKind, type SessionTokenSelection } from '../../shared/oauth-token-pool.js';
 import { coolActiveToken } from '../../shared/quota-pool-rotation.js';
 import { findClaudeExecutable } from '../../shared/find-claude-executable.js';
 import type { ActiveSession, PendingMessageWithId, SDKUserMessage } from '../worker-types.js';
@@ -34,6 +34,7 @@ import {
   globalRateLimitStore,
   buildUsageLimitHitProps,
   extractRateLimitInfo,
+  quotaAbortResetsAt,
   shouldAbortForQuota,
 } from './RateLimitStore.js';
 
@@ -627,6 +628,10 @@ export class ClaudeProvider {
     // broken stream, so the catch below leaves it to the runner, which books
     // it in observer health.
     let responseProcessingThrew = false;
+    // FORK P18: the token selection of THIS spawn, filled by buildIsolatedEnvWithFreshOAuth.
+    // A holder object, because TypeScript narrows a `let` assigned in a callback to
+    // `never` after an await. Declared outside the try so the catch below reads it.
+    const spawn: { selection?: SessionTokenSelection } = {};
     let turnUsage: ReturnType<typeof collectClaudeTurnUsage> | undefined;
     try {
       session.unusableClaudeLoginReason = null;
@@ -636,16 +641,19 @@ export class ClaudeProvider {
       const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth(true, {
         standIn: session.claudeAuthOverride ?? undefined,
         onUnusableLogin: reason => { session.unusableClaudeLoginReason = reason; },
+        onTokenSelected: selection => { spawn.selection = selection; },
         ...(sessionConfigDir !== undefined ? { sessionConfigDir } : {}),
       }));
       session.observerAuth = observerCredentialOf(isolatedEnv);
+      // FORK P18: a restarted generator overwrites this, as it does observerAuth.
+      session.observerToken = spawn.selection;
       turnUsage = collectClaudeTurnUsage(observerCallRecorder(() => this.dbManager.getSessionStore().db, {
         sessionDbId: session.sessionDbId, provider: 'claude',
         billing: claudeUsageBilling(isolatedEnv), model: modelId || null,
       }));
       // A quota-fallback run is labelled by what it actually bills: the quota
       // guard protects a login it runs on, and never pauses a key.
-      const authMethod = !session.claudeAuthOverride ? getAuthMethodDescription()
+      const authMethod = !session.claudeAuthOverride ? getAuthMethodDescription(spawn.selection)
         : session.observerAuth === 'api-key' ? 'API key (quota fallback run)'
           : 'Claude Code OAuth token (quota fallback run)';
       // The account this generator bills for its whole life: its env (and so
@@ -665,7 +673,8 @@ export class ClaudeProvider {
         shouldResume,
         resume_parameter: shouldResume ? session.memorySessionId : '(none - fresh start)',
         lastPromptNumber: session.lastPromptNumber,
-        authMethod
+        authMethod,
+        ...credentialFields(spawn.selection),
       });
 
       if (session.lastPromptNumber > 1) {
@@ -781,11 +790,12 @@ export class ClaudeProvider {
           // so a `rejected` snapshot here means the user's own Claude Code
           // session is out of usage too. set() dedupes: one event per
           // exhausted window, not one per observer request against the wall.
-          if (globalRateLimitStore.set({ ...info, profile: observerProfile })) {
+          if (globalRateLimitStore.set({ ...info, profile: observerProfile, ...credentialFields(spawn.selection) })) {
             logger.warn('SDK', 'Subscription usage limit hit', {
               sessionDbId: session.sessionDbId,
               window: info.rateLimitType,
               overageStatus: info.overageStatus,
+              ...credentialFields(spawn.selection),
             });
             captureEvent('usage_limit_hit', {
               ...buildUsageLimitHitProps(info),
@@ -800,12 +810,15 @@ export class ClaudeProvider {
           const decision = shouldAbortForQuota(authMethod, globalRateLimitStore, Date.now(), observerProfile, {
             requestServed: turnServed,
             currentEvent: info,
+            // FORK P18 (G1): a snapshot from another credential is not this session's quota.
+            credential: credentialTag(spawn.selection),
           });
           if (decision.abort) {
             logger.warn('SDK', `Aborting session for quota guard: ${decision.reason}`, {
               sessionDbId: session.sessionDbId,
               window: decision.window,
               authMethod,
+              ...credentialFields(spawn.selection),
             });
             // 'quota:<window>:<kind>': the category stays quota and the window
             // stays the second field, and the kind travels with the abort so
@@ -815,10 +828,20 @@ export class ClaudeProvider {
             // WINDOWS-FORK (P4): cool only the token that hit the wall. When a
             // healthy pool token remains, drop the old snapshots so the rotated
             // session is not re-aborted by them; SessionRoutes restarts the generator.
-            const cooled = coolActiveToken('quota_exhausted');
-            logger.info('OAUTH', `Quota guard cooled active token: id=${cooled.cooledId ?? 'none'} rotatedTo=${cooled.rotatedToId ?? 'none'}`, {
+            // FORK P18: cool the credential THIS session spawned on, until the reset of
+            // the window that tripped. A missing, past or over-cap reset keeps the 1 h default.
+            const cooled = coolActiveToken('quota_exhausted', undefined, {
+              selection: spawn.selection,
+              resetsAtMs: quotaAbortResetsAt(decision),
+              window: decision.window,
+            });
+            logger.info('OAUTH', `Quota guard cooled active token: id=${cooled.cooledId ?? 'none'} rotatedTo=${cooled.rotatedToId ?? 'none'}` +
+              ` origin=${cooled.cooledOrigin ?? 'none'} label=${cooled.cooledLabel ?? 'none'}` +
+              ` until=${cooled.cooledUntil !== undefined ? new Date(cooled.cooledUntil).toISOString() : 'none'}` +
+              ` basis=${cooled.cooldownBasis ?? 'none'}`, {
               sessionDbId: session.sessionDbId,
               window: decision.window,
+              ...credentialFields(spawn.selection),
             });
             if (cooled.rotatedToId) globalRateLimitStore.clear();
             try {
@@ -1207,14 +1230,18 @@ export class ClaudeProvider {
           }
           return undefined;
         })();
-        const tokenSelection = getLastTokenSelection();
-        if (rotatable && tokenSelection?.source === 'file-fallback' && oauthTokenPool.lastSelectedId) {
-          oauthTokenPool.markCooldown(oauthTokenPool.lastSelectedId, poolKind as CooldownKind, retryAfterMs);
+        // FORK P18: this spawn's own selection, never the module-level last selection
+        // that every concurrent spawn overwrites. No selection means nothing is cooled.
+        const tokenSelection = spawn.selection;
+        const failedPoolId = tokenSelection?.origin === 'pool' ? tokenSelection.poolId : undefined;
+        if (rotatable && failedPoolId) {
+          oauthTokenPool.markCooldown(failedPoolId, poolKind as CooldownKind, retryAfterMs);
           const rotatedToId = oauthTokenPool.firstHealthyId();
-          logger.info('OAUTH', `Pool token marked cooling; pool exhausted=${oauthTokenPool.allExhausted()} cooledId=${oauthTokenPool.lastSelectedId} rotatedTo=${rotatedToId ?? 'none'}`, {
-            failedId: oauthTokenPool.lastSelectedId,
+          logger.info('OAUTH', `Pool token marked cooling; pool exhausted=${oauthTokenPool.allExhausted()} cooledId=${failedPoolId} rotatedTo=${rotatedToId ?? 'none'}`, {
+            failedId: failedPoolId,
             kind: poolKind,
             sessionDbId: session.sessionDbId,
+            ...credentialFields(tokenSelection),
           });
           // The rate-limit store is global, not per token.
           if (rotatedToId) globalRateLimitStore.clear();
@@ -1227,14 +1254,16 @@ export class ClaudeProvider {
           }
         } else if (
           rotatable &&
-          (tokenSelection?.source === 'keychain' || tokenSelection?.source === 'env-fallback')
+          (tokenSelection?.origin === 'keychain' || tokenSelection?.origin === 'credentials-file' || tokenSelection?.origin === 'env-fallback')
         ) {
           markKeychainCooldown(poolKind as CooldownKind, retryAfterMs);
           const rotatedToId = oauthTokenPool.firstHealthyId();
           logger.info('OAUTH', `Keychain/env token cooled after ${poolKind}; next call will try pool rotatedTo=${rotatedToId ?? 'none'}`, {
-            source: tokenSelection.source,
+            // Legacy vocabulary: a stored login from the credentials file logged as 'keychain'.
+            source: tokenSelection.origin === 'env-fallback' ? 'env-fallback' : 'keychain',
             kind: poolKind,
             sessionDbId: session.sessionDbId,
+            ...credentialFields(tokenSelection),
           });
           if (rotatedToId) globalRateLimitStore.clear();
         } else if (poolKind === 'auth_invalid') {

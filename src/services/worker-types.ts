@@ -4,6 +4,7 @@ import type { Response } from 'express';
 import type { PaidSendBudget } from './worker/paid-send-budget.js';
 import type { TransientRecoveryMessageSource } from './worker/session/TransientRecoveryQueue.js';
 import type { ClaudeCredential } from '../shared/quota-cooldown.js';
+import type { SessionTokenSelection } from '../shared/oauth-token-pool.js';
 import type { MediaAttachmentRef, MediaFailureDescriptor } from '../shared/media-contract.js';
 
 export interface ConversationMessage {
@@ -45,6 +46,13 @@ export interface ActiveSession {
    * like observerProfile. Unset for a gateway token, which is neither.
    */
   observerAuth?: ClaudeCredential;
+  /**
+   * FORK P18: the token selection (origin, pool id, label, never a token) the
+   * latest Claude generator was spawned on; fixed at spawn like observerAuth. A
+   * quota or auth refusal cools exactly this credential, not whatever the
+   * module-level last selection holds after another session spawned.
+   */
+  observerToken?: SessionTokenSelection;
   /**
    * Why the latest Claude generator was spawned with no login it could use
    * (#6319), else null. Fixed at spawn like observerAuth; GeneratorRunner

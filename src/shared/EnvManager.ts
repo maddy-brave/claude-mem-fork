@@ -21,6 +21,7 @@ import {
   type ClaudeCredentialProfile,
   type OAuthTokenResult,
 } from './oauth-token.js';
+import { credentialTag, oauthTokenPool, type SessionTokenSelection } from './oauth-token-pool.js';
 
 /** #2753 — the credential profile's label for logging (never the token itself): 'default' for the bare keychain entry, else the config dir's basename. */
 function resolveConfigDirProfileLabel(): string {
@@ -42,6 +43,40 @@ export function credentialProfileKey(profile: ClaudeCredentialProfile): string {
   if (!profile.explicitConfigDir) return 'default';
   const suffix = createHash('sha256').update(profile.configDir.normalize('NFC')).digest('hex').slice(0, 8);
   return `${basename(profile.configDir)}#${suffix}`;
+}
+
+/**
+ * FORK P18: the account label of a stored login for logs and health: the config
+ * dir's basename, or 'default' for the bare entry. Mirrors resolveConfigDirProfileLabel,
+ * which reads the worker setting, where a session needs the profile of its own
+ * spawn. Never a token and never a full path.
+ */
+export function credentialProfileLabel(profile: ClaudeCredentialProfile): string {
+  return profile.explicitConfigDir ? basename(profile.configDir) : 'default';
+}
+
+/** FORK P18: the selection one spawn reports for a present token read. Ids and labels only. */
+function sessionSelectionOf(
+  result: Extract<OAuthTokenResult, { kind: 'present' }>,
+  profile: ClaudeCredentialProfile,
+): SessionTokenSelection {
+  if (result.source === 'file-fallback') {
+    const label = result.poolId ? oauthTokenPool.labelOf(result.poolId) : undefined;
+    return {
+      origin: 'pool',
+      ...(result.poolId ? { poolId: result.poolId } : {}),
+      ...(label ? { label } : {}),
+    };
+  }
+  if (result.source === 'env-fallback') return { origin: 'env-fallback' };
+  return { origin: result.source, label: credentialProfileLabel(profile) };
+}
+
+/** FORK P18: the text a selection adds to the auth description: its tag and account label. */
+function credentialSuffix(selection: SessionTokenSelection | null | undefined): string {
+  const tag = credentialTag(selection);
+  if (tag === undefined) return '';
+  return ` credential=${tag}${selection?.label ? ` account=${selection.label}` : ''}`;
 }
 
 /** The quota key for the credential the next Claude spawn will use. */
@@ -526,9 +561,16 @@ export async function buildIsolatedEnvWithFreshOAuth(
     onUnusableLogin?: (reason: string) => void;
     /** Per-session observer account; see IsolatedEnvOptions.sessionConfigDir. */
     sessionConfigDir?: string | null;
+    /**
+     * FORK P18: called once per spawn that picked a login, with its origin, pool
+     * id and label, never the token. It carries the result of this call's own
+     * read, so unlike the module-level last selection it cannot be overwritten
+     * by a concurrent spawn. Not called when no login was found.
+     */
+    onTokenSelected?: (selection: SessionTokenSelection) => void;
   } = {},
 ): Promise<Record<string, string>> {
-  const { standIn, onUnusableLogin, sessionConfigDir } = options;
+  const { standIn, onUnusableLogin, sessionConfigDir, onTokenSelected } = options;
   const hasSessionConfigDir = Object.prototype.hasOwnProperty.call(options, 'sessionConfigDir');
   const isolatedEnv = buildIsolatedEnv(
     includeCredentials,
@@ -605,6 +647,7 @@ export async function buildIsolatedEnvWithFreshOAuth(
         expiresAt,
       });
       clearStaleMarker();
+      onTokenSelected?.({ origin: 'claude-mem-env' });
       return isolatedEnv;
     }
     logger.warn(
@@ -648,6 +691,9 @@ export async function buildIsolatedEnvWithFreshOAuth(
 
   switch (result.kind) {
     case 'present':
+      // FORK P18: the stored login is the credential in use whether it is injected
+      // below or left to the CLI, so report it before the near-expiry break.
+      onTokenSelected?.(sessionSelectionOf(result, credentialProfile));
       // #6650: a child given the token by env keeps it for its whole run and
       // cannot refresh it. Claude Code refreshes a stored login in its last
       // minutes and revokes the old token, so near expiry the child reads
@@ -753,15 +799,22 @@ export function hasConfiguredClaudeOAuthToken(): boolean {
   return !!token && !isPastExpiry(decodeJwtExpMs(token));
 }
 
-export function getAuthMethodDescription(): string {
+/**
+ * FORK P18: with no argument the text is byte-identical to before. With the
+ * selection a session captured at spawn, it also names the credential and
+ * account that session really runs on, as ` credential=<tag> account=<label>`.
+ * The text still starts with 'API key' for an API key, which isApiKeyAuth reads.
+ */
+export function getAuthMethodDescription(selection?: SessionTokenSelection | null): string {
+  const suffix = credentialSuffix(selection);
   if (hasAnthropicApiKey()) {
-    return 'API key (from ~/.claude-mem/.env)';
+    return `API key (from ~/.claude-mem/.env)${suffix}`;
   }
   if (hasAnthropicAuthToken()) {
-    return 'Gateway auth token (from ~/.claude-mem/.env)';
+    return `Gateway auth token (from ~/.claude-mem/.env)${suffix}`;
   }
   if (hasConfiguredClaudeOAuthToken()) {
-    return 'Long-lived CLAUDE_CODE_OAUTH_TOKEN (from ~/.claude-mem/.env)';
+    return `Long-lived CLAUDE_CODE_OAUTH_TOKEN (from ~/.claude-mem/.env)${suffix}`;
   }
   // Note: this is a quick sync hint for logging — the authoritative OAuth
   // path is buildIsolatedEnvWithFreshOAuth() which reads the keychain at
@@ -770,8 +823,11 @@ export function getAuthMethodDescription(): string {
   // never the token itself — the profile is the whole point (which
   // config-dir identity's keychain entry this worker will inject).
   const profile = resolveConfigDirProfileLabel();
-  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
-    return `Claude Code OAuth token (env, refreshed via keychain at spawn) profile=${profile}`;
+  if (selection?.origin === 'pool') {
+    return `Claude Code OAuth token (pool token injected at spawn) profile=${profile}${suffix}`;
   }
-  return `Claude Code OAuth token (read from the Claude Code credential store at spawn) profile=${profile}`;
+  if (process.env.CLAUDE_CODE_OAUTH_TOKEN) {
+    return `Claude Code OAuth token (env, refreshed via keychain at spawn) profile=${profile}${suffix}`;
+  }
+  return `Claude Code OAuth token (read from the Claude Code credential store at spawn) profile=${profile}${suffix}`;
 }

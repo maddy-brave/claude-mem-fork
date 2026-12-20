@@ -10,8 +10,15 @@
  */
 
 import { logger } from '../utils/logger.js';
-import { getLastTokenSelection, markKeychainCooldown } from './oauth-token.js';
-import { oauthTokenPool, type CooldownKind } from './oauth-token-pool.js';
+import { markKeychainCooldown } from './oauth-token.js';
+import {
+  DEFAULT_COOLDOWN_MS,
+  oauthTokenPool,
+  quotaCooldownFromReset,
+  type CooldownKind,
+  type SessionTokenSelection,
+  type TokenOrigin,
+} from './oauth-token-pool.js';
 
 /** Sliding window for the restart guard. */
 export const POOL_RESTART_WINDOW_MS = 10 * 60_000;
@@ -23,24 +30,92 @@ export interface CoolActiveResult {
   cooledId?: string;
   /** Id of the healthy pool token the next start will use, if any. */
   rotatedToId?: string;
+  /** FORK P18: origin of the credential that was cooled, if any. */
+  cooledOrigin?: TokenOrigin;
+  /** FORK P18: account label of the cooled credential, if it has one. */
+  cooledLabel?: string;
+  /** FORK P18: epoch ms at which the cooled credential becomes usable again. */
+  cooledUntil?: number;
+  /** FORK P18: account label of the healthy pool token the next start will use, if it has one. */
+  rotatedToLabel?: string;
+  /** FORK P18: what set the cooldown length. */
+  cooldownBasis?: 'retry_after' | 'reset' | 'default';
 }
 
 /**
- * Cool the token the last request used. Pool tokens cool in the pool; a
- * keychain or env token cools through the keychain cooldown so the next read
- * falls through to the pool.
+ * FORK P18: what coolActiveToken needs from the caller. `selection` is the
+ * credential THIS session spawned on, captured at spawn. It is a required key
+ * on purpose: there is no fallback to the module-level last selection, which
+ * every concurrent spawn overwrites.
  */
-export function coolActiveToken(kind: CooldownKind, retryAfterMs?: number): CoolActiveResult {
-  const selection = getLastTokenSelection();
-  let cooledId: string | undefined;
-  if (selection?.source === 'file-fallback') {
-    cooledId = selection.poolId ?? oauthTokenPool.lastSelectedId;
-    if (cooledId) oauthTokenPool.markCooldown(cooledId, kind, retryAfterMs);
-  } else if (selection?.source === 'keychain' || selection?.source === 'env-fallback') {
-    markKeychainCooldown(kind, retryAfterMs);
-    cooledId = selection.source;
+export interface CoolContext {
+  selection: SessionTokenSelection | null | undefined;
+  /** Quota abort only: the reset of the window that tripped, in epoch ms. */
+  resetsAtMs?: number;
+  /** Test seam for the reset arithmetic, default Date.now(). */
+  now?: number;
+  /** The window that tripped, named only in the over-cap warning. */
+  window?: string;
+}
+
+/**
+ * Cool the credential `ctx.selection` names, the one this session spawned on.
+ * Pool tokens cool in the pool; a stored login or env token cools through the
+ * keychain cooldown so the next read falls through to the pool. The .env token
+ * of the data dir has no cooldown gate, so it cools nothing.
+ *
+ * Duration: an explicit `retryAfterMs` wins. A quota exhaustion with a usable
+ * `resetsAtMs` cools until that reset plus the margin. Anything else takes the
+ * default for the kind.
+ */
+export function coolActiveToken(
+  kind: CooldownKind,
+  retryAfterMs: number | undefined,
+  ctx: CoolContext,
+): CoolActiveResult {
+  const selection = ctx.selection ?? undefined;
+  let duration = DEFAULT_COOLDOWN_MS[kind];
+  let cooldownBasis: CoolActiveResult['cooldownBasis'] = 'default';
+  if (retryAfterMs !== undefined) {
+    duration = retryAfterMs;
+    cooldownBasis = 'retry_after';
+  } else if (kind === 'quota_exhausted') {
+    const fromReset = quotaCooldownFromReset(ctx.resetsAtMs, ctx.now ?? Date.now(), ctx.window);
+    if (fromReset !== undefined) {
+      duration = fromReset;
+      cooldownBasis = 'reset';
+    }
   }
-  return { cooledId, rotatedToId: oauthTokenPool.firstHealthyId() };
+
+  let cooledId: string | undefined;
+  let cooledLabel: string | undefined;
+  if (selection?.origin === 'pool' && selection.poolId) {
+    oauthTokenPool.markCooldown(selection.poolId, kind, duration);
+    cooledId = selection.poolId;
+    cooledLabel = selection.label ?? oauthTokenPool.labelOf(selection.poolId);
+  } else if (selection?.origin === 'credentials-file' || selection?.origin === 'keychain') {
+    markKeychainCooldown(kind, duration);
+    // Legacy id, so log readers that match on it keep working.
+    cooledId = 'keychain';
+    cooledLabel = selection.label;
+  } else if (selection?.origin === 'env-fallback') {
+    markKeychainCooldown(kind, duration);
+    cooledId = 'env-fallback';
+    cooledLabel = selection.label;
+  }
+
+  const rotatedToId = oauthTokenPool.firstHealthyId();
+  const rotatedToLabel = rotatedToId ? oauthTokenPool.labelOf(rotatedToId) : undefined;
+  if (cooledId === undefined) return { rotatedToId, rotatedToLabel };
+  return {
+    cooledId,
+    rotatedToId,
+    cooledOrigin: selection?.origin,
+    cooledLabel,
+    cooledUntil: Date.now() + duration,
+    rotatedToLabel,
+    cooldownBasis,
+  };
 }
 
 export type PoolRotationReason =

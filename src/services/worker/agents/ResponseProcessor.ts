@@ -29,7 +29,6 @@ import {
   routeAroundUnservableProviderIfLoaded,
   syncObserverHealthQuotaCooldown,
 } from '../../../shared/quota-cooldown.js';
-import { getLastTokenSelection } from '../../../shared/oauth-token.js';
 import { KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, oauthTokenPool } from '../../../shared/oauth-token-pool.js';
 import { coolActiveToken } from '../../../shared/quota-pool-rotation.js';
 import { recycleObserverConversation } from '../session/recycle-conversation.js';
@@ -776,16 +775,25 @@ export { hasUnfinishedObservationBlock } from '../../../sdk/parser.js';
  * KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, and only when a healthy pool token exists
  * to take over: cooling it with none would push the next read onto a cooling
  * pool token ahead of a login that is still good.
+ *
+ * FORK P18: the credential cooled is the one this session spawned on, read from
+ * session.observerToken. The module-level last selection is overwritten by every
+ * concurrent spawn, so it can name another session's token. A session with no
+ * captured selection, or one on the .env token, cools nothing.
  */
 function coolRefusedCredential(session: ActiveSession, providerName: string): string | undefined {
   if (providerName !== 'claude' || session.observerAuth !== 'subscription') return undefined;
   if (session.fallbackFrom != null || session.claudeAuthOverride != null) return undefined;
-  const source = getLastTokenSelection()?.source;
-  if (source === 'file-fallback') {
-    return coolActiveToken('auth_invalid').rotatedToId;
+  const selection = session.observerToken;
+  const origin = selection?.origin;
+  if (origin === 'pool') {
+    return coolActiveToken('auth_invalid', undefined, { selection }).rotatedToId;
   }
-  if ((source === 'keychain' || source === 'env-fallback') && oauthTokenPool.hasHealthyToken()) {
-    return coolActiveToken('auth_invalid', KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS).rotatedToId;
+  if (
+    (origin === 'credentials-file' || origin === 'keychain' || origin === 'env-fallback') &&
+    oauthTokenPool.hasHealthyToken()
+  ) {
+    return coolActiveToken('auth_invalid', KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, { selection }).rotatedToId;
   }
   return undefined;
 }

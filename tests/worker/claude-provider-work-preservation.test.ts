@@ -41,6 +41,9 @@ const { globalRateLimitStore } = await import('../../src/services/worker/RateLim
 const { SessionRoutes } = await import('../../src/services/worker/http/routes/SessionRoutes.js');
 const { getQuotaCooldown, resetQuotaCooldownsForTesting } = await import('../../src/shared/quota-cooldown.js');
 const { resetDependencyStatusesForTesting } = await import('../../src/shared/dependency-health.js');
+const { oauthTokenPool } = await import('../../src/shared/oauth-token-pool.js');
+const { clearKeychainCooldown, getLastTokenSelection, readClaudeOAuthToken } = await import('../../src/shared/oauth-token.js');
+const { logger } = await import('../../src/utils/logger.js');
 
 const SESSION_ID = 6106;
 const SKIP_REPLY = '<skip_summary reason="noise" />';
@@ -636,6 +639,150 @@ describe('work preservation — ordering and durable state', () => {
       await withTimeout(run, 'startSession after abort');
     } finally {
       store.close();
+    }
+  });
+});
+
+// P18: a quota abort cools the aborting session's own credential until the window
+// reset, tags the snapshot with that credential, and survives a polluted global.
+describe('P18 quota cooldown, credential tag and per-session cooling', () => {
+  const HOUR = 3_600_000;
+  const savedEnv = {
+    poolFile: process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE,
+    prefer: process.env.CLAUDE_MEM_OAUTH_PREFER_POOL,
+  };
+  let p18Dir: string;
+
+  function armPool(lines: string[]): string[] {
+    const file = join(p18Dir, '.oauth_tokens');
+    writeFileSync(file, lines.join('\n') + '\n', 'utf-8');
+    process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = file;
+    oauthTokenPool.resetForTests();
+    return oauthTokenPool.loadPool().map(e => e.id);
+  }
+
+  function cooldownOf(id: string): number | undefined {
+    return oauthTokenPool.statusSnapshot().find(s => s.id === id)?.cooldownUntil;
+  }
+
+  /** Another concurrent spawn moves the module-level selection to the first healthy pool token. */
+  function pollutGlobalSelection(): void {
+    sdkFixture.onSpawn = async () => {
+      process.env.CLAUDE_MEM_OAUTH_PREFER_POOL = '1';
+      await readClaudeOAuthToken();
+    };
+  }
+
+  beforeEach(() => {
+    p18Dir = mkdtempSync(join(tmpdir(), 'claude-mem-p18-wp-'));
+    process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = join(p18Dir, 'no-pool-file');
+    delete process.env.CLAUDE_MEM_OAUTH_PREFER_POOL;
+    oauthTokenPool.resetForTests();
+    clearKeychainCooldown();
+    globalRateLimitStore.clear();
+    sdkFixture.selection = undefined;
+    sdkFixture.onSpawn = undefined;
+  });
+
+  afterEach(() => {
+    sdkFixture.selection = undefined;
+    sdkFixture.onSpawn = undefined;
+    if (savedEnv.poolFile === undefined) delete process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE;
+    else process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = savedEnv.poolFile;
+    if (savedEnv.prefer === undefined) delete process.env.CLAUDE_MEM_OAUTH_PREFER_POOL;
+    else process.env.CLAUDE_MEM_OAUTH_PREFER_POOL = savedEnv.prefer;
+    oauthTokenPool.resetForTests();
+    clearKeychainCooldown();
+    globalRateLimitStore.clear();
+    rmSync(p18Dir, { recursive: true, force: true });
+  });
+
+  it('a quota abort cools the pool token until the window reset', async () => {
+    const [first, second] = armPool(['acct-one: fake-p18-wp-1', 'acct-two: fake-p18-wp-2']);
+    sdkFixture.selection = { origin: 'pool', poolId: first, label: 'acct-one' };
+    const h = createHarness(1);
+    liveSessions.push(h.session);
+    const { run } = await claimFirstObservation(h);
+
+    const resetsAt = Date.now() + 36 * HOUR;
+    sdk().frame({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.95, resetsAt } });
+    await withTimeout(run, 'startSession after quota guard');
+
+    expect(h.session.abortReason).toBe('quota:seven_day:quota_guard');
+    expect(h.session.observerToken).toEqual(sdkFixture.selection as never);
+    const until = cooldownOf(first)!;
+    expect(until).toBeGreaterThanOrEqual(resetsAt + 60_000);
+    expect(until).toBeLessThan(resetsAt + 60_000 + 10_000);
+    expect(cooldownOf(second)).toBeUndefined();
+    // A healthy token remains, so the old snapshots are dropped.
+    expect(globalRateLimitStore.get('seven_day')).toBeUndefined();
+  });
+
+  it('a quota abort cools the session own token under a polluted global selection', async () => {
+    const [first, second] = armPool(['fake-p18-wp-a', 'fake-p18-wp-b']);
+    sdkFixture.selection = { origin: 'pool', poolId: second };
+    pollutGlobalSelection();
+    const h = createHarness(1);
+    liveSessions.push(h.session);
+    const { run } = await claimFirstObservation(h);
+    expect(getLastTokenSelection()?.poolId).toBe(first);
+
+    sdk().frame({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.95, resetsAt: Date.now() + 36 * HOUR } });
+    await withTimeout(run, 'startSession after quota guard');
+
+    expect(cooldownOf(second)).toBeDefined();
+    expect(cooldownOf(first)).toBeUndefined();
+  });
+
+  it('the entry and the abort log carry the credential', async () => {
+    sdkFixture.selection = { origin: 'credentials-file', label: 'claude-bravecorp' };
+    const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const h = createHarness(1);
+      liveSessions.push(h.session);
+      const { run } = await claimFirstObservation(h);
+
+      sdk().frame({ type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', status: 'rejected', resetsAt: Date.now() + 36 * HOUR } });
+      await withTimeout(run, 'startSession after quota refusal');
+
+      expect(h.session.abortReason).toBe('quota:seven_day:quota_exhausted');
+      const entry = globalRateLimitStore.get('seven_day') as Record<string, unknown>;
+      expect(entry.credential).toBe('credentials-file');
+      expect(entry.credentialLabel).toBe('claude-bravecorp');
+      const contextOf = (needle: string) =>
+        warnSpy.mock.calls.find(call => String(call[1]).includes(needle))?.[2] as Record<string, unknown> | undefined;
+      for (const needle of ['Subscription usage limit hit', 'Aborting session for quota guard']) {
+        const context = contextOf(needle);
+        expect(context?.credential).toBe('credentials-file');
+        expect(context?.credentialLabel).toBe('claude-bravecorp');
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('a thrown rate_limit error cools the session own token with the header retry time', async () => {
+    const [first, second] = armPool(['fake-p18-wp-c', 'fake-p18-wp-d']);
+    sdkFixture.selection = { origin: 'pool', poolId: second };
+    pollutGlobalSelection();
+    const infoSpy = spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      const h = createHarness(1);
+      liveSessions.push(h.session);
+      const { run } = await claimFirstObservation(h);
+
+      const before = Date.now();
+      sdk().fail(Object.assign(new Error('Too many requests'), { status: 429, headers: { 'retry-after': '120' } }));
+      await withTimeout(run, 'startSession after a thrown rate limit').catch(() => {});
+
+      const until = cooldownOf(second)!;
+      expect(until).toBeGreaterThanOrEqual(before + 120_000);
+      expect(until).toBeLessThan(before + 120_000 + 10_000);
+      expect(cooldownOf(first)).toBeUndefined();
+      const messages = infoSpy.mock.calls.map(call => String(call[1]));
+      expect(messages.some(m => m.includes('Pool token marked cooling') && m.includes(`cooledId=${second}`))).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
     }
   });
 });

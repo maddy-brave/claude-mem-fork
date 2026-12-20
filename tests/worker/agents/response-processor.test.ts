@@ -8,7 +8,7 @@ import { recordObserverFailure, readObserverHealth } from '../../../src/shared/o
 import { recordQuotaExhausted, getQuotaCooldown, resetQuotaCooldownsForTesting } from '../../../src/shared/quota-cooldown.js';
 import { logger } from '../../../src/utils/logger.js';
 import { clearKeychainCooldown, readClaudeOAuthToken } from '../../../src/shared/oauth-token.js';
-import { oauthTokenPool } from '../../../src/shared/oauth-token-pool.js';
+import { oauthTokenPool, type SessionTokenSelection } from '../../../src/shared/oauth-token-pool.js';
 
 // Capture real exports before mock.module mutates the live namespace, then
 // re-register the snapshots in afterAll so these partial stubs do not leak
@@ -1366,6 +1366,8 @@ describe('ResponseProcessor', () => {
       setPlatform('aix' as NodeJS.Platform);
       const result = await readClaudeOAuthToken();
       expect(result.kind === 'present' && result.source).toBe('file-fallback');
+      const poolId = result.kind === 'present' ? result.poolId : undefined;
+      spawned = { origin: 'pool', poolId, label: poolId ? oauthTokenPool.labelOf(poolId) : undefined };
     }
 
     /** The run was spawned on the keychain login. */
@@ -1373,7 +1375,11 @@ describe('ResponseProcessor', () => {
       setPlatform('darwin');
       const result = await readClaudeOAuthToken(keychainExec as never);
       expect(result.kind === 'present' && result.source).toBe('keychain');
+      spawned = { origin: 'keychain' };
     }
+
+    /** What the aborting session captured at its own spawn, as ClaudeProvider keeps it on session.observerToken. */
+    let spawned: SessionTokenSelection | undefined;
 
     async function nextSpawnSource(): Promise<string | undefined> {
       const result = process.platform === 'darwin'
@@ -1383,10 +1389,58 @@ describe('ResponseProcessor', () => {
     }
 
     async function refuse(text: string, overrides: Partial<ActiveSession> = {}): Promise<ActiveSession> {
-      const session = createMockSession({ observerAuth: 'subscription', ...overrides });
+      const session = createMockSession({ observerAuth: 'subscription', observerToken: spawned, ...overrides });
       await processAgentResponse(text, session, mockDbManager, mockSessionManager, mockWorker, 100, null, 'TestAgent');
       return session;
     }
+
+    it('cools the session own pool token when the global selection points at another', async () => {
+      armPool(['pool-token-a', 'pool-token-b']);
+      await spawnOnPool();
+      const [a, b] = oauthTokenPool.statusSnapshot();
+      expect(oauthTokenPool.lastSelectedId).toBe(a.id);
+
+      await refuse(REFUSAL, { observerToken: { origin: 'pool', poolId: b.id } });
+
+      const after = Object.fromEntries(oauthTokenPool.statusSnapshot().map(s => [s.id, s.cooldownUntil]));
+      expect(after[b.id]).toBeDefined();
+      expect(after[a.id]).toBeUndefined();
+    });
+
+    it('cools nothing when the session captured no token selection', async () => {
+      armPool(['pool-token-a', 'pool-token-b']);
+      await spawnOnPool();
+
+      const session = await refuse(REFUSAL, { observerToken: undefined });
+
+      expect(session.abortReason).toBe('auth:observer_text');
+      expect(oauthTokenPool.statusSnapshot().every(entry => entry.cooldownUntil === undefined)).toBe(true);
+    });
+
+    it('cools nothing for a claude-mem env token selection', async () => {
+      armPool(['pool-token-a', 'pool-token-b']);
+      await spawnOnPool();
+
+      await refuse(REFUSAL, { observerToken: { origin: 'claude-mem-env' } });
+
+      expect(oauthTokenPool.statusSnapshot().every(entry => entry.cooldownUntil === undefined)).toBe(true);
+    });
+
+    it('cools a stored login selection for 15 min when the global points at the pool', async () => {
+      armPool(['pool-token-a', 'pool-token-b']);
+      await spawnOnPool();
+      const realNow = Date.now();
+
+      await refuse(REFUSAL, { observerToken: { origin: 'credentials-file' } });
+
+      expect(oauthTokenPool.statusSnapshot().every(entry => entry.cooldownUntil === undefined)).toBe(true);
+      setPlatform('aix' as NodeJS.Platform);
+      process.env.CLAUDE_CODE_OAUTH_TOKEN = 'fake-p18-env-token';
+      expect(await nextSpawnSource()).toBe('file-fallback');
+      const nowSpy = spyOn(Date, 'now').mockImplementation(() => realNow + 16 * 60_000);
+      expect(await nextSpawnSource()).toBe('env-fallback');
+      nowSpy.mockRestore();
+    });
 
     it('cools a refused pool token for the 6 h default and leaves the others healthy', async () => {
       armPool(['pool-token-refused', 'pool-token-spare']);

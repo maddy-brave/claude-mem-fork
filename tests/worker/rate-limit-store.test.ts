@@ -9,6 +9,8 @@ import {
   minutesUntilReset,
   buildUsageLimitHitProps,
   explainQuotaAbort,
+  quotaAbortResetsAt,
+  type QuotaDecision,
   type RateLimitInfo,
   type RateLimitWindow,
 } from '../../src/services/worker/RateLimitStore.js';
@@ -1319,5 +1321,122 @@ describe('extractRateLimitInfo', () => {
   it('ignores a rate_limit_event with no payload', () => {
     expect(extractRateLimitInfo({ type: 'rate_limit_event' })).toBeUndefined();
     expect(extractRateLimitInfo({ type: 'rate_limit_event', rate_limit_info: null })).toBeUndefined();
+  });
+});
+
+// P18: each snapshot names the credential that produced it, the abort decision
+// exposes its reset time, and (G1) a caller skips snapshots from another credential.
+describe('P18 credential tag and abort reset time', () => {
+  const cliAuth = 'Claude Code OAuth token (read from system keychain at spawn) profile=personal';
+
+  it('keeps credential and credentialLabel on the entry and the health view', () => {
+    const store = freshStore();
+    store.set({
+      rateLimitType: 'seven_day',
+      utilization: 0.5,
+      credential: 'pool:abc',
+      credentialLabel: 'claude-bravecorp',
+    });
+    const health = store.getMostRecentByWindow().seven_day as Record<string, unknown>;
+    expect(health.credential).toBe('pool:abc');
+    expect(health.credentialLabel).toBe('claude-bravecorp');
+  });
+
+  it('copies the credential onto unifiedWindows siblings', () => {
+    const store = freshStore();
+    store.set({
+      rateLimitType: 'seven_day',
+      status: 'allowed',
+      credential: 'pool:abc',
+      credentialLabel: 'claude-bravecorp',
+      unifiedWindows: { five_hour: { utilization: 0.2, resetsAt: FIXED_NOW + 3_600_000 } },
+    });
+    const sibling = store.get('five_hour') as Record<string, unknown>;
+    expect(sibling.credential).toBe('pool:abc');
+    expect(sibling.credentialLabel).toBe('claude-bravecorp');
+  });
+
+  it('an untagged event does not inherit an older tag', () => {
+    const store = freshStore();
+    store.set({ rateLimitType: 'seven_day', utilization: 0.5, credential: 'pool:abc' });
+    store.set({ rateLimitType: 'seven_day', utilization: 0.6 });
+    const entry = store.get('seven_day') as Record<string, unknown>;
+    expect(entry.credential).toBeUndefined();
+    expect(entry.credentialLabel).toBeUndefined();
+  });
+
+  it('quotaAbortResetsAt reads each reason', () => {
+    const resetAt = FIXED_NOW + 86_400_000;
+    const limit = freshStore();
+    limit.set({ rateLimitType: 'seven_day', utilization: 0.97, resetsAt: resetAt });
+    const limitDecision = shouldAbortForQuota(cliAuth, limit, FIXED_NOW);
+    expect(limitDecision.pause?.reason.kind).toBe('limit_guard');
+    expect(quotaAbortResetsAt(limitDecision)).toBe(resetAt);
+
+    const buffer = freshStore();
+    const soon = FIXED_NOW + 5 * 60_000;
+    buffer.set({ rateLimitType: 'five_hour', utilization: 0.9, resetsAt: soon });
+    const bufferDecision = shouldAbortForQuota(cliAuth, buffer, FIXED_NOW);
+    expect(bufferDecision.pause?.reason.kind).toBe('reset_buffer_guard');
+    expect(quotaAbortResetsAt(bufferDecision)).toBe(soon);
+
+    const rejected = freshStore();
+    rejected.set({ rateLimitType: 'seven_day', status: 'rejected', resetsAt: resetAt });
+    const rejectedDecision = shouldAbortForQuota(cliAuth, rejected, FIXED_NOW);
+    expect(rejectedDecision.pause?.reason.kind).toBe('used_up');
+    expect(quotaAbortResetsAt(rejectedDecision)).toBe(resetAt);
+  });
+
+  it('quotaAbortResetsAt is undefined without an abort or for observer_text', () => {
+    expect(quotaAbortResetsAt({ abort: false })).toBeUndefined();
+    const observerText = { abort: true, reason: 'quota:observer_text', window: 'default' } as unknown as QuotaDecision;
+    expect(quotaAbortResetsAt(observerText)).toBeUndefined();
+    const rejectedNoReset = freshStore();
+    rejectedNoReset.set({ rateLimitType: 'seven_day', status: 'rejected' });
+    const decision = shouldAbortForQuota(cliAuth, rejectedNoReset, FIXED_NOW);
+    expect(decision.abort).toBe(true);
+    expect(quotaAbortResetsAt(decision)).toBeUndefined();
+  });
+
+  it('the guard decision ignores credential tags when the caller passes none', () => {
+    const tagged = freshStore();
+    tagged.set({ rateLimitType: 'seven_day', utilization: 0.97, resetsAt: FIXED_NOW + 86_400_000, credential: 'pool:abc' });
+    const plain = freshStore();
+    plain.set({ rateLimitType: 'seven_day', utilization: 0.97, resetsAt: FIXED_NOW + 86_400_000 });
+    expect(shouldAbortForQuota(cliAuth, tagged, FIXED_NOW)).toEqual(shouldAbortForQuota(cliAuth, plain, FIXED_NOW));
+  });
+
+  it('G1: skips an entry whose credential tag differs from the caller', () => {
+    const store = freshStore();
+    store.set({ rateLimitType: 'seven_day_opus', utilization: 0.97, resetsAt: FIXED_NOW + 86_400_000, credential: 'pool:aaa' });
+    expect(shouldAbortForQuota(cliAuth, store, FIXED_NOW, undefined, { credential: 'pool:bbb' }).abort).toBe(false);
+    const same = shouldAbortForQuota(cliAuth, store, FIXED_NOW, undefined, { credential: 'pool:aaa' });
+    expect(same.abort).toBe(true);
+    expect(same.window).toBe('seven_day_opus');
+  });
+
+  it('G1: skips another credential\'s provider rejection too', () => {
+    const store = freshStore();
+    store.set({ rateLimitType: 'five_hour', status: 'rejected', resetsAt: FIXED_NOW + 60_000, credential: 'pool:aaa' });
+    expect(shouldAbortForQuota(cliAuth, store, FIXED_NOW, undefined, { credential: 'pool:bbb' }).abort).toBe(false);
+  });
+
+  it('G1: applies an untagged entry, and every entry when the caller has no tag', () => {
+    const untagged = freshStore();
+    untagged.set({ rateLimitType: 'seven_day', utilization: 0.97, resetsAt: FIXED_NOW + 86_400_000 });
+    expect(shouldAbortForQuota(cliAuth, untagged, FIXED_NOW, undefined, { credential: 'pool:bbb' }).abort).toBe(true);
+
+    const tagged = freshStore();
+    tagged.set({ rateLimitType: 'seven_day', utilization: 0.97, resetsAt: FIXED_NOW + 86_400_000, credential: 'pool:aaa' });
+    expect(shouldAbortForQuota(cliAuth, tagged, FIXED_NOW, undefined, {}).abort).toBe(true);
+  });
+
+  it('G1: still checks the caller\'s own windows when another credential\'s are skipped', () => {
+    const store = freshStore();
+    store.set({ rateLimitType: 'five_hour', utilization: 0.99, credential: 'pool:aaa' });
+    store.set({ rateLimitType: 'seven_day', utilization: 0.95, credential: 'pool:bbb' });
+    const decision = shouldAbortForQuota(cliAuth, store, FIXED_NOW, undefined, { credential: 'pool:bbb' });
+    expect(decision.abort).toBe(true);
+    expect(decision.window).toBe('seven_day');
   });
 });

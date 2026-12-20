@@ -121,7 +121,8 @@ describe('observer rotates to the pool after an in-band auth refusal (fork P4)',
     process.env.CLAUDE_MEM_OAUTH_PREFER_POOL = '1';
     const result = await readClaudeOAuthToken();
     expect(result.kind === 'present' && result.source).toBe('file-fallback');
-    coolActiveToken('auth_invalid');
+    const poolId = result.kind === 'present' ? result.poolId : undefined;
+    coolActiveToken('auth_invalid', undefined, { selection: { origin: 'pool', poolId } });
     session.abortReason = 'auth:observer_text';
   }
 

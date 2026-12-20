@@ -128,6 +128,10 @@ export function installScriptedClaudeSdk(options: { eager?: boolean; endOnInputD
     messages: [] as Array<any>,
     capturedOptions: [] as Array<Record<string, any>>,
     credentials: {} as Record<string, string>,
+    /** P18: when set, the env builder mock reports it through options.onTokenSelected, as the real builder does. */
+    selection: undefined as Record<string, unknown> | undefined,
+    /** P18: runs after the selection is reported, so a test can move the module-level selection. */
+    onSpawn: undefined as (() => void | Promise<void>) | undefined,
     currentSdk: null as FakeSdk | null,
     sdk(): FakeSdk {
       if (!state.currentSdk) throw new Error('query() was never called');
@@ -170,7 +174,11 @@ export function installScriptedClaudeSdk(options: { eager?: boolean; endOnInputD
     findClaudeExecutable: () => options.executable ?? '/mock/claude',
   }));
   mock.module('../../../src/shared/EnvManager.js', () => ({ ...actualEnvManager,
-    buildIsolatedEnvWithFreshOAuth: async () => ({ PATH: process.env.PATH ?? '', ...state.credentials }),
+    buildIsolatedEnvWithFreshOAuth: async (_isPrimary?: boolean, envOptions?: { onTokenSelected?: (selection: any) => void }) => {
+      if (state.selection) envOptions?.onTokenSelected?.(state.selection);
+      await state.onSpawn?.();
+      return { PATH: process.env.PATH ?? '', ...state.credentials };
+    },
     getAuthMethodDescription: () => 'test-auth',
   }));
   mock.module('../../../src/supervisor/process-registry.js', () => ({ ...actualProcessRegistry,

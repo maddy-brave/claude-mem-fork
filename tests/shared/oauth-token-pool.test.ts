@@ -1,8 +1,16 @@
-import { describe, it, expect, afterEach, afterAll } from 'bun:test';
+import { describe, it, expect, afterEach, afterAll, spyOn } from 'bun:test';
 import * as fs from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { oauthTokenPool } from '../../src/shared/oauth-token-pool.js';
+import {
+  oauthTokenPool,
+  quotaCooldownFromReset,
+  credentialTag,
+  credentialFields,
+  QUOTA_RESET_MARGIN_MS,
+  MAX_QUOTA_COOLDOWN_MS,
+} from '../../src/shared/oauth-token-pool.js';
+import { logger } from '../../src/utils/logger.js';
 import { planPoolRotation, resetPoolRestartGuard, POOL_RESTART_WINDOW_MS } from '../../src/shared/quota-pool-rotation.js';
 
 /**
@@ -196,5 +204,92 @@ describe('pool-aware quota rotation planning', () => {
     expect(tripped.reason).toBe('guard_tripped');
     // Restarts age out of the window.
     expect(planPoolRotation(t0 + POOL_RESTART_WINDOW_MS + 2).rotate).toBe(true);
+  });
+});
+
+describe('P18 labels and reset cooldown', () => {
+  it('keeps a safe label and exposes it through labelOf', () => {
+    const entries = writeAndLoad('p18-label.tokens', ['claude-bravecorp: fake-p18-token-label']);
+    expect(entries).toHaveLength(1);
+    expect(entries[0].token).toBe('fake-p18-token-label');
+    expect(oauthTokenPool.labelOf(entries[0].id)).toBe('claude-bravecorp');
+    expect(oauthTokenPool.labelOf('000000000000')).toBeUndefined();
+  });
+
+  it('drops a label that starts with sk- or is over 40 characters', () => {
+    const longPrefix = 'a'.repeat(41);
+    const entries = writeAndLoad('p18-unsafe.tokens', [
+      'sk-ant-oat-bad:fake-p18-rest',
+      `${longPrefix}:fake-p18-long`,
+    ]);
+    expect(entries).toHaveLength(2);
+    // Token values are unchanged from the pre-P18 parser so pool ids stay stable.
+    expect(entries[0].token).toBe('fake-p18-rest');
+    expect(entries[1].token).toBe('fake-p18-long');
+    expect(oauthTokenPool.labelOf(entries[0].id)).toBeUndefined();
+    expect(oauthTokenPool.labelOf(entries[1].id)).toBeUndefined();
+  });
+
+  it('statusSnapshot and the load log carry the label and never the token', () => {
+    const infoSpy = spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      writeFixture('p18-status.tokens', ['acct-one: fake-p18-secret-one', 'fake-p18-secret-two']);
+      const entries = oauthTokenPool.loadPool();
+      const snapshot = JSON.stringify(oauthTokenPool.statusSnapshot());
+      expect(snapshot).toContain('acct-one');
+      expect(snapshot).not.toContain('fake-p18-secret-one');
+      expect(snapshot).not.toContain('fake-p18-secret-two');
+      oauthTokenPool.markCooldown(entries[0].id, 'rate_limit');
+      const logged = JSON.stringify(infoSpy.mock.calls);
+      expect(logged).toContain('acct-one');
+      expect(logged).toContain('Pool token cooled: id=');
+      expect(logged).not.toContain('fake-p18-secret');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('quotaCooldownFromReset returns time to reset plus margin', () => {
+    const now = 1_800_000_000_000;
+    expect(quotaCooldownFromReset(now + 3_600_000, now)).toBe(3_600_000 + 60_000);
+    expect(QUOTA_RESET_MARGIN_MS).toBe(60_000);
+  });
+
+  it('quotaCooldownFromReset returns undefined for bad input', () => {
+    const now = 1_800_000_000_000;
+    expect(quotaCooldownFromReset(undefined, now)).toBeUndefined();
+    expect(quotaCooldownFromReset(Number.NaN, now)).toBeUndefined();
+    expect(quotaCooldownFromReset(Number.POSITIVE_INFINITY, now)).toBeUndefined();
+    expect(quotaCooldownFromReset(now - 1, now)).toBeUndefined();
+    expect(quotaCooldownFromReset(now, now)).toBeUndefined();
+  });
+
+  it('quotaCooldownFromReset honours the cap', () => {
+    const now = 1_800_000_000_000;
+    const atCap = now + MAX_QUOTA_COOLDOWN_MS - QUOTA_RESET_MARGIN_MS;
+    expect(MAX_QUOTA_COOLDOWN_MS).toBe(7 * 24 * 60 * 60_000 + 60 * 60_000);
+    expect(quotaCooldownFromReset(atCap, now)).toBe(MAX_QUOTA_COOLDOWN_MS);
+    const warnSpy = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      expect(quotaCooldownFromReset(atCap + 1, now)).toBeUndefined();
+      expect(warnSpy.mock.calls.some(c => String(c[1]).includes('Quota reset beyond cap'))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('credentialTag and credentialFields', () => {
+    expect(credentialTag({ origin: 'pool', poolId: '5da7153a6047' })).toBe('pool:5da7153a6047');
+    expect(credentialTag({ origin: 'credentials-file' })).toBe('credentials-file');
+    expect(credentialTag({ origin: 'keychain' })).toBe('keychain');
+    expect(credentialTag({ origin: 'env-fallback' })).toBe('env-fallback');
+    expect(credentialTag({ origin: 'claude-mem-env' })).toBe('claude-mem-env');
+    expect(credentialTag(undefined)).toBeUndefined();
+    expect(credentialTag(null)).toBeUndefined();
+    expect(credentialFields(undefined)).toEqual({});
+    expect(credentialFields(null)).toEqual({});
+    expect(credentialFields({ origin: 'pool', poolId: 'abc', label: 'acct' }))
+      .toEqual({ credential: 'pool:abc', credentialLabel: 'acct' });
+    expect(credentialFields({ origin: 'keychain' })).toEqual({ credential: 'keychain' });
   });
 });

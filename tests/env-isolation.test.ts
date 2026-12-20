@@ -15,6 +15,7 @@ import {
 } from '../src/shared/EnvManager.js';
 import { sanitizeEnv } from '../src/supervisor/env-sanitizer.js';
 import * as oauthToken from '../src/shared/oauth-token.js';
+import { oauthTokenPool } from '../src/shared/oauth-token-pool.js';
 import { SettingsDefaultsManager } from '../src/shared/SettingsDefaultsManager.js';
 import { paths, CLAUDE_CONFIG_DIR, DEFAULT_CLAUDE_CONFIG_DIR, MARKETPLACE_ROOT } from '../src/shared/paths.js';
 import { logger } from '../src/utils/logger.js';
@@ -1118,5 +1119,125 @@ describe('#6319: a stored login the observer cannot use is loud', () => {
   it('a lapsed (not ended) login is left to the CLI refresh and is not reported', async () => {
     const { unusableLogin } = await spawnWith({ kind: 'expired', reason: 'The Claude Code login in the credential store has expired', expiresAt: 1 });
     expect(unusableLogin).toBeNull();
+  });
+});
+
+describe('P18: the spawn reports which credential it picked, and the description names it', () => {
+  const LONG_LIVED = 'sk-ant-oat01-p18-long-lived-fake';
+  const POOL_TOKEN = 'fake-p18-pool-token-value';
+  let poolDir: string;
+  let savedPoolFile: string | undefined;
+
+  beforeAll(() => {
+    fs.mkdirSync(TEST_DATA_DIR, { recursive: true, mode: 0o700 });
+    process.env.CLAUDE_MEM_ENV_FILE = TEST_ENV_FILE;
+  });
+
+  afterAll(() => {
+    if (ORIGINAL_ENV_FILE === undefined) delete process.env.CLAUDE_MEM_ENV_FILE;
+    else process.env.CLAUDE_MEM_ENV_FILE = ORIGINAL_ENV_FILE;
+  });
+
+  beforeEach(() => {
+    clearEnvFile();
+    clearAnthropicEnv();
+    savedPoolFile = process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE;
+    poolDir = fs.mkdtempSync(join(tmpdir(), 'claude-mem-p18-env-'));
+    const poolFile = join(poolDir, '.oauth_tokens');
+    fs.writeFileSync(poolFile, `claude-bravecorp: ${POOL_TOKEN}\n`, 'utf-8');
+    process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = poolFile;
+    oauthTokenPool.resetForTests();
+  });
+
+  afterEach(() => {
+    clearEnvFile();
+    restoreOriginalEnv();
+    if (savedPoolFile === undefined) delete process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE;
+    else process.env.CLAUDE_MEM_OAUTH_TOKENS_FILE = savedPoolFile;
+    oauthTokenPool.resetForTests();
+    fs.rmSync(poolDir, { recursive: true, force: true });
+  });
+
+  async function spawnReporting(store: oauthToken.OAuthTokenResult) {
+    const oauthSpy = spyOn(oauthToken, 'readClaudeOAuthToken').mockResolvedValue(store);
+    const dataDirSpy = spyOn(paths, 'dataDir').mockImplementation(() => TEST_DATA_DIR);
+    try {
+      const selections: unknown[] = [];
+      const env = await buildIsolatedEnvWithFreshOAuth(true, { onTokenSelected: selection => { selections.push(selection); } });
+      return { env, selections, readCalls: oauthSpy.mock.calls.length };
+    } finally {
+      dataDirSpy.mockRestore();
+      oauthSpy.mockRestore();
+    }
+  }
+
+  it('getAuthMethodDescription with no argument is unchanged', () => {
+    const plain = getAuthMethodDescription();
+    expect(plain).toContain('Claude Code OAuth token (read from the Claude Code credential store at spawn) profile=');
+    expect(plain).not.toContain('credential=');
+    expect(getAuthMethodDescription(undefined)).toBe(plain);
+    expect(getAuthMethodDescription(null)).toBe(plain);
+    fs.writeFileSync(TEST_ENV_FILE, `CLAUDE_CODE_OAUTH_TOKEN=${LONG_LIVED}\n`, { mode: 0o600 });
+    expect(getAuthMethodDescription()).toBe('Long-lived CLAUDE_CODE_OAUTH_TOKEN (from ~/.claude-mem/.env)');
+  });
+
+  it('getAuthMethodDescription names the pool credential and label, and not the token', () => {
+    const [entry] = oauthTokenPool.loadPool();
+    const description = getAuthMethodDescription({ origin: 'pool', poolId: entry.id, label: 'claude-bravecorp' });
+    expect(description).toContain('Claude Code OAuth token (pool token injected at spawn) profile=');
+    expect(description).toContain(`credential=pool:${entry.id}`);
+    expect(description).toContain('account=claude-bravecorp');
+    expect(description).not.toContain(POOL_TOKEN);
+    const unlabelled = getAuthMethodDescription({ origin: 'pool', poolId: entry.id });
+    expect(unlabelled).toContain(`credential=pool:${entry.id}`);
+    expect(unlabelled).not.toContain('account=');
+  });
+
+  it('getAuthMethodDescription appends the credential to the existing text for a stored login', () => {
+    const description = getAuthMethodDescription({ origin: 'credentials-file', label: 'work-profile' });
+    expect(description).toContain('Claude Code OAuth token (read from the Claude Code credential store at spawn) profile=');
+    expect(description).toContain(' credential=credentials-file account=work-profile');
+  });
+
+  it('onTokenSelected receives origin, poolId and label, and never the token', async () => {
+    const [entry] = oauthTokenPool.loadPool();
+    const { env, selections } = await spawnReporting({ kind: 'present', token: POOL_TOKEN, source: 'file-fallback', poolId: entry.id });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(POOL_TOKEN);
+    expect(selections).toEqual([{ origin: 'pool', poolId: entry.id, label: 'claude-bravecorp' }]);
+    const selection = selections[0] as Record<string, unknown>;
+    expect('token' in selection).toBe(false);
+    expect(JSON.stringify(selection)).not.toContain(POOL_TOKEN);
+  });
+
+  it('onTokenSelected reports a stored login by its source with the profile label', async () => {
+    const { selections } = await spawnReporting({ kind: 'present', token: 'fake-p18-store-token', source: 'credentials-file' });
+    expect(selections).toHaveLength(1);
+    expect((selections[0] as { origin: string }).origin).toBe('credentials-file');
+    expect(typeof (selections[0] as { label?: string }).label).toBe('string');
+    const env = await spawnReporting({ kind: 'present', token: 'fake-p18-env-token', source: 'env-fallback' });
+    expect((env.selections[0] as { origin: string }).origin).toBe('env-fallback');
+  });
+
+  it('onTokenSelected reports claude-mem-env for the .env token', async () => {
+    fs.writeFileSync(TEST_ENV_FILE, `CLAUDE_CODE_OAUTH_TOKEN=${LONG_LIVED}\n`, { mode: 0o600 });
+    const { env, selections, readCalls } = await spawnReporting({ kind: 'present', token: 'unused-store-token', source: 'keychain' });
+    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe(LONG_LIVED);
+    expect(selections).toEqual([{ origin: 'claude-mem-env' }]);
+    expect(readCalls).toBe(0);
+  });
+
+  it('onTokenSelected is called before the near-expiry break', async () => {
+    const { selections } = await spawnReporting({
+      kind: 'present', token: 'fake-p18-near-expiry', source: 'keychain', expiresAt: Date.now() + 1_000,
+    });
+    expect(selections).toHaveLength(1);
+    expect((selections[0] as { origin: string }).origin).toBe('keychain');
+  });
+
+  it('onTokenSelected is not called when no login was found', async () => {
+    const absent = await spawnReporting({ kind: 'absent', reason: 'none' });
+    expect(absent.selections).toEqual([]);
+    const expired = await spawnReporting({ kind: 'expired', reason: 'stored login expired', expiresAt: 1 });
+    expect(expired.selections).toEqual([]);
   });
 });

@@ -5371,6 +5371,9 @@ var init_observed_billing = __esm({
 import { existsSync as existsSync12, readFileSync as readFileSync8 } from "fs";
 import { join as join10 } from "path";
 import { createHash as createHash6 } from "crypto";
+function isSafeLabel(candidate) {
+  return SAFE_LABEL.test(candidate) && !candidate.startsWith("sk-");
+}
 function deriveId(token) {
   return createHash6("sha256").update(token).digest("hex").slice(0, 12);
 }
@@ -5387,11 +5390,13 @@ function parseTokenFile(filePath) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
     let tokenValue;
+    let label;
     const colonIdx = trimmed.indexOf(":");
     if (colonIdx > 0) {
       const beforeColon = trimmed.slice(0, colonIdx);
       if (beforeColon.length > 0 && !/\s/.test(beforeColon)) {
         tokenValue = trimmed.slice(colonIdx + 1).trim();
+        if (isSafeLabel(beforeColon)) label = beforeColon;
       } else {
         tokenValue = trimmed;
       }
@@ -5401,12 +5406,12 @@ function parseTokenFile(filePath) {
     if (!tokenValue) continue;
     if (!seen.has(tokenValue)) {
       seen.add(tokenValue);
-      entries.push({ id: deriveId(tokenValue), token: tokenValue });
+      entries.push({ id: deriveId(tokenValue), token: tokenValue, ...label !== void 0 ? { label } : {} });
     }
   }
   return entries;
 }
-var DEFAULT_COOLDOWN_MS, KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, OAuthTokenPool, oauthTokenPool;
+var DEFAULT_COOLDOWN_MS, KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS, MAX_QUOTA_COOLDOWN_MS, SAFE_LABEL, OAuthTokenPool, oauthTokenPool;
 var init_oauth_token_pool = __esm({
   "src/shared/oauth-token-pool.ts"() {
     "use strict";
@@ -5421,6 +5426,8 @@ var init_oauth_token_pool = __esm({
       // 6 h (treat as likely-dead)
     };
     KEYCHAIN_AUTH_REFUSED_COOLDOWN_MS = 15 * 6e4;
+    MAX_QUOTA_COOLDOWN_MS = 7 * 24 * 60 * 6e4 + 60 * 6e4;
+    SAFE_LABEL = /^[A-Za-z][A-Za-z0-9._-]{0,39}$/;
     OAuthTokenPool = class {
       _entries = [];
       _cooldowns = /* @__PURE__ */ new Map();
@@ -5439,7 +5446,8 @@ var init_oauth_token_pool = __esm({
         this._loaded = true;
         if (this._entries.length > 0) {
           logger.info("OAUTH", `Token pool loaded: ${this._entries.length} token(s)`, {
-            ids: this._entries.map((e) => e.id)
+            ids: this._entries.map((e) => e.id),
+            labels: this._entries.map((e) => e.label ?? null)
           });
         }
         return this._entries;
@@ -5455,6 +5463,11 @@ var init_oauth_token_pool = __esm({
       /** The id of the most-recently selected token. */
       get lastSelectedId() {
         return this._lastSelectedId;
+      }
+      /** FORK P18: the safe account label of a pool token, or undefined when it has none. */
+      labelOf(id) {
+        this.ensureLoaded();
+        return this._entries.find((e) => e.id === id)?.label;
       }
       /**
        * Select the first token whose cooldown has expired.
@@ -5490,7 +5503,8 @@ var init_oauth_token_pool = __esm({
         const duration3 = retryAfterMs ?? DEFAULT_COOLDOWN_MS[kind];
         const until = Date.now() + duration3;
         this._cooldowns.set(id, until);
-        logger.info("OAUTH", `Pool token cooled: id=${id} kind=${kind} cooldownUntil=${new Date(until).toISOString()}`);
+        const label = this._entries.find((e) => e.id === id)?.label;
+        logger.info("OAUTH", `Pool token cooled: id=${id} kind=${kind} cooldownUntil=${new Date(until).toISOString()}${label ? ` label=${label}` : ""}`);
       }
       /**
        * True if at least one token OTHER than lastSelectedId has cooldownUntil <= now.
@@ -5542,7 +5556,8 @@ var init_oauth_token_pool = __esm({
         this.ensureLoaded();
         return this._entries.map((e) => ({
           id: e.id,
-          cooldownUntil: this._cooldowns.get(e.id)
+          cooldownUntil: this._cooldowns.get(e.id),
+          ...e.label !== void 0 ? { label: e.label } : {}
         }));
       }
     };
@@ -5607,6 +5622,7 @@ var init_EnvManager = __esm({
     init_SettingsDefaultsManager();
     init_observed_billing();
     init_oauth_token();
+    init_oauth_token_pool();
     CREDENTIAL_KEYS = [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_FALLBACK_API_KEY",
@@ -5744,7 +5760,7 @@ __export(request_judge_exports, {
 import { readFileSync as readFileSync10 } from "node:fs";
 import { join as join11 } from "node:path";
 function packageVersion() {
-  if (true) return "17.4.1-fork.3";
+  if (true) return "17.4.1-fork.4";
   try {
     return JSON.parse(readFileSync10(new URL("../../../package.json", import.meta.url), "utf8")).version || "0.0.0-dev";
   } catch {

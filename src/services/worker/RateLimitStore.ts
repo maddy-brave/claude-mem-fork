@@ -156,8 +156,11 @@ export class RateLimitStore {
       if (window === key || malformedWindows.has(window)) continue;
       // State carries forward only within one account: another account's
       // reset time or rejection says nothing about this account's window.
+      // FORK P18: pool tokens share one profile, so the credential tag decides too.
       const cachedWindow = this.entries.get(window);
-      const previousWindow = cachedWindow && !isOtherProfile(cachedWindow, info.profile)
+      const previousWindow = cachedWindow
+        && !isOtherProfile(cachedWindow, info.profile)
+        && !isOtherCredential(cachedWindow, info.credential)
         ? cachedWindow
         : undefined;
       // Carry the cached reset only while it is still ahead: an expired one

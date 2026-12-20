@@ -22,7 +22,8 @@
  *     a piece of itself into logs or /api/health.
  *   - de-duplicates identical token values preserving first-seen order
  *
- * Raw token values are NEVER logged. Logs reference poolId only.
+ * Raw token values are NEVER logged. Logs reference the pool id and, when the
+ * label passes SAFE_LABEL, the account label.
  */
 
 import { existsSync, readFileSync } from 'fs';
@@ -159,7 +160,7 @@ function parseTokenFile(filePath: string): PoolEntry[] {
         // prefix that passes the safe-label rule is kept, and only as a label.
         if (isSafeLabel(beforeColon)) label = beforeColon;
       } else {
-        // Token itself contains a ':' (e.g. sk-ant-oat...:...) — use as-is
+        // The prefix holds whitespace, so it is not a label — use the line as-is
         tokenValue = trimmed;
       }
     } else {
